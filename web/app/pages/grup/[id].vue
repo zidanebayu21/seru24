@@ -8,6 +8,7 @@ import { CHAT_PREFETCH_OFFSET, bubbleStatus, formatClock, formatDayLabel, format
 import { searchMessages } from '#shared/search-core'
 import { EMPTY_GROUP_PRESENCE, createGroupPresence, groupPresenceLabel, type GroupPresence } from '#shared/group-presence-core'
 import { MAX_PINS } from '#shared/pin-core'
+import type { ForwardPayload } from '#shared/forward-core'
 
 const route = useRoute()
 const id = String(route.params.id)
@@ -340,6 +341,16 @@ const download = async (l: GroupLine) => {
   downloads.value = { ...downloads.value, [l.key]: { progress: '' } }
 }
 
+// teruskan pesan (teks atau file) ke chat/grup lain
+const forwardOpen = ref(false)
+const forwardPayload = ref<ForwardPayload | null>(null)
+const openForward = (l: GroupLine) => {
+  const payload: ForwardPayload | null = l.file ? { file: l.file } : l.text ? { text: l.text } : null
+  if (!payload) return
+  forwardPayload.value = payload
+  forwardOpen.value = true
+}
+
 const startReply = (l: GroupLine) => {
   replyingTo.value = l
   void nextTick(() => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus())
@@ -604,6 +615,9 @@ const report = async () => {
               <button v-if="l.id && !l.pending && !l.deleted" type="button" class="icon-reply" aria-label="Balas pesan" title="Balas" @click="startReply(l)">
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8L5 13l5 5" /><path d="M5 13h9a5 5 0 0 1 5 5" /></svg>
               </button>
+              <button v-if="l.id && !l.pending && !l.deleted && (l.file || l.text)" type="button" class="icon-fwd" aria-label="Teruskan pesan" title="Teruskan" @click="openForward(l)">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 8l5 5-5 5" /><path d="M19 13h-9a5 5 0 0 0-5 5" /></svg>
+              </button>
               <button v-if="l.mine && l.id && !l.deleted" type="button" class="icon-del" aria-label="Hapus pesan" title="Hapus pesan" @click="confirmRemove(l)">
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /></svg>
               </button>
@@ -712,6 +726,7 @@ const report = async () => {
       </button>
     </form>
     <ScheduleDialog :open="scheduleOpen" :busy="scheduleBusy" :error="scheduleError" @close="scheduleOpen = false" @pick="confirmSchedule" @invalid="(message) => { scheduleError = message }" />
+    <ForwardDialog :open="forwardOpen" :payload="forwardPayload" @close="forwardOpen = false" />
     <DropOverlay v-if="dragging" :target="title" />
   </main>
 </template>
@@ -771,7 +786,7 @@ const report = async () => {
 .foot { justify-content: flex-end; gap: 6px; font-size: 11px; }
 .ticks { color: var(--muted); }
 .ticks.read { color: var(--accent); }
-.icon-pin, .icon-reply, .icon-del { background: none; border: 0; padding: 2px; color: var(--muted); cursor: pointer; line-height: 0; }
+.icon-pin, .icon-reply, .icon-del, .icon-fwd { background: none; border: 0; padding: 2px; color: var(--muted); cursor: pointer; line-height: 0; }
 .icon-pin.on { color: var(--accent); }
 .empty { text-align: center; padding: 24px 0; }
 .replying { padding: 6px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }

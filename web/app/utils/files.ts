@@ -1,6 +1,7 @@
 import { fromBase64, toBase64 } from '#shared/crypto'
 import {
   FILE_CHUNK_BYTES,
+  createTransferMeter,
   baseMime,
   isPreviewableImage,
   isVoiceFile,
@@ -130,6 +131,18 @@ export const fetchAudioUrl = async (file: FileMessageBody, onProgress?: Progress
 export const fetchImageUrl = async (file: FileMessageBody, onProgress?: Progress): Promise<string> => {
   if (!isPreviewableImage(file)) throw new Error('Bukan gambar yang bisa dipratinjau')
   return URL.createObjectURL(new Blob([await fetchDecrypted(file, onProgress)], { type: baseMime(file.mime) }))
+}
+
+/** Salin file ke percakapan lain (teruskan pesan): unduh + dekripsi, lalu enkripsi ulang dan unggah ke tujuan. */
+export const copyFileTo = async (
+  conversationId: string,
+  file: FileMessageBody,
+  onProgress?: (status: string) => void,
+): Promise<FileMessageBody> => {
+  const down = createTransferMeter('Mengunduh')
+  const plain = await fetchDecrypted(file, (done, total) => onProgress?.(down(done, total).label))
+  const up = createTransferMeter('Mengunggah')
+  return uploadFile(conversationId, new File([plain], file.name, { type: file.mime }), (done, total) => onProgress?.(up(done, total).label))
 }
 
 /** Hapus dokumen di server dan Google Drive (hanya pengunggah). */

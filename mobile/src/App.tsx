@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, AppState, BackHandler, Linking, StatusBar, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import type { Conversation } from '../../web/shared/chat-core';
-import { loadCachedAccount, restoreSession, setRealtimeActive, type RestoreStatus } from './lib/core';
+import { listConversations, loadCachedAccount, restoreSession, setRealtimeActive, type RestoreStatus } from './lib/core';
+import type { Destination } from '../../web/shared/forward-core';
+import { clearShared, getPendingShare, type PendingShare } from './lib/share';
 import { isStandby, loadStandby } from './lib/standby';
 import { flushOutbox } from './lib/outbox';
 import { stopRadar } from './lib/radar';
@@ -13,12 +15,13 @@ import { ChatListScreen } from './screens/ChatListScreen';
 import { ChatScreen } from './screens/ChatScreen';
 import { GroupScreen } from './screens/GroupScreen';
 import { NewGroupScreen } from './screens/NewGroupScreen';
+import { ShareScreen } from './screens/ShareScreen';
 import { NearbyChatScreen } from './screens/NearbyChatScreen';
 import { NearbyScreen } from './screens/NearbyScreen';
 import { colors, isDarkMode, loadTheme, onThemeChange, themeVersion, ui } from './theme';
 
 // boot = membaca profil tersimpan (sekejap, layar kosong); loading = belum pernah masuk di perangkat ini
-type Screen = { name: 'boot' } | { name: 'loading' } | { name: 'auth' } | { name: 'list' } | { name: 'chat'; conversation: Conversation } | { name: 'nearby' } | { name: 'nearbyChat'; userId: string } | { name: 'newGroup'; invite?: string } | { name: 'group'; groupId: string };
+type Screen = { name: 'boot' } | { name: 'loading' } | { name: 'auth' } | { name: 'list' } | { name: 'chat'; conversation: Conversation; share?: PendingShare } | { name: 'nearby' } | { name: 'nearbyChat'; userId: string } | { name: 'newGroup'; invite?: string } | { name: 'group'; groupId: string; share?: PendingShare } | { name: 'share'; share: PendingShare };
 
 const RETRY_MS = 15_000;
 
@@ -36,7 +39,7 @@ const App = () => {
     if (invite) setScreen({ name: 'newGroup', invite });
   };
   const signedIn =
-    screen.name === 'list' || screen.name === 'chat' || screen.name === 'nearby' || screen.name === 'nearbyChat' || screen.name === 'newGroup' || screen.name === 'group';
+    screen.name === 'list' || screen.name === 'chat' || screen.name === 'nearby' || screen.name === 'nearbyChat' || screen.name === 'newGroup' || screen.name === 'group' || screen.name === 'share';
 
   // Deep link undangan: bila belum masuk, disimpan dan dibuka setelah masuk.
   const pendingInvite = useRef<string | null>(null);
@@ -113,11 +116,39 @@ const App = () => {
 
   useEffect(() => onThemeChange(() => setThemeTick(themeVersion())), []);
 
+  // "Bagikan ke seru24" dari aplikasi lain: isi yang menunggu dibaca saat sudah masuk dan setiap app dibuka kembali.
+  useEffect(() => {
+    if (!signedIn) return undefined;
+    const check = () => void getPendingShare().then(share => (share ? setScreen({ name: 'share', share }) : undefined));
+    check();
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'active') check();
+    });
+    return () => sub.remove();
+  }, [signedIn]);
+
+  const cancelShare = () => {
+    void clearShared();
+    setScreen({ name: 'list' });
+  };
+
+  /** Buka tujuan yang dipilih; isinya dikirim dari layar itu (teks jadi draf, file langsung diunggah). */
+  const openShared = async (destination: Destination, share: PendingShare) => {
+    if (destination.kind === 'group') {
+      setScreen({ name: 'group', groupId: destination.conversationId, share });
+      return;
+    }
+    const [conversation] = await listConversations({ id: destination.conversationId }).catch(() => []);
+    if (conversation) setScreen({ name: 'chat', conversation, share });
+    else cancelShare();
+  };
+
   // Tombol back: kembali satu layar, bukan keluar app. Dari daftar chat dibiarkan keluar (return false).
   // chat dan group menangani back sendiri (menutup panel dulu).
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (screen.name === 'nearbyChat') setScreen({ name: 'nearby' });
+      if (screen.name === 'share') cancelShare();
+      else if (screen.name === 'nearbyChat') setScreen({ name: 'nearby' });
       else if (screen.name === 'nearby' || screen.name === 'newGroup') setScreen({ name: 'list' });
       else return false;
       return true;
@@ -176,11 +207,13 @@ const App = () => {
       case 'nearbyChat':
         return <NearbyChatScreen userId={screen.userId} onBack={() => setScreen({ name: 'nearby' })} />;
       case 'chat':
-        return <ChatScreen conversation={screen.conversation} onBack={() => setScreen({ name: 'list' })} />;
+        return <ChatScreen conversation={screen.conversation} share={screen.share} onBack={() => setScreen({ name: 'list' })} />;
       case 'newGroup':
         return <NewGroupScreen key={screen.invite ?? "new"} initialInvite={screen.invite} onBack={() => setScreen({ name: 'list' })} onOpenGroup={groupId => setScreen({ name: 'group', groupId })} />;
+      case 'share':
+        return <ShareScreen share={screen.share} onCancel={cancelShare} onChoose={destination => void openShared(destination, screen.share)} />;
       case 'group':
-        return <GroupScreen groupId={screen.groupId} onBack={() => setScreen({ name: 'list' })} />;
+        return <GroupScreen groupId={screen.groupId} share={screen.share} onBack={() => setScreen({ name: 'list' })} />;
     }
   };
 

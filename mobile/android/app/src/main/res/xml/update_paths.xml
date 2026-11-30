@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Hanya folder cache/updates yang dibagikan ke pemasang paket Android (UpdateModule). -->
+<!-- Hanya folder cache/updates (pemasang paket, UpdateModule) dan cache/shared (hasil foto kamera, FileModule.takePhoto) yang dibagikan. -->
 <paths>
     <cache-path name="updates" path="updates/" />
+    <cache-path name="shared" path="shared/" />
 </paths>

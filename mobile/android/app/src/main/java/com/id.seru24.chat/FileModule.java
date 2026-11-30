@@ -6,11 +6,14 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.Intent;
+import androidx.core.content.FileProvider;
+import android.content.ClipData;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.webkit.MimeTypeMap;
 import android.util.Base64;
 
 import com.facebook.react.bridge.ActivityEventListener;
@@ -53,6 +56,7 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public class FileModule extends ReactContextBaseJavaModule {
     private static final int PICK_REQUEST = 4243;
+    private static final int CAMERA_REQUEST = 4244;
     private static final int CHUNK_BYTES = 3 * 1024 * 1024; // sama dengan FILE_CHUNK_BYTES di web/shared/file-core.ts
     private static final int TAG_BITS = 128;
     private static final int RETRIES = 3;
@@ -60,10 +64,25 @@ public class FileModule extends ReactContextBaseJavaModule {
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
 
     private Promise pickPromise;
+    private Promise cameraPromise;
+    private File cameraFile;
 
     private final ActivityEventListener activityListener = new BaseActivityEventListener() {
         @Override
         public void onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
+            if (requestCode == CAMERA_REQUEST && cameraPromise != null) {
+                Promise promise = cameraPromise;
+                File photo = cameraFile;
+                cameraPromise = null;
+                cameraFile = null;
+                if (resultCode == Activity.RESULT_OK && photo != null && photo.isFile() && photo.length() > 0) {
+                    promise.resolve(describe(Uri.fromFile(photo)));
+                } else {
+                    if (photo != null) photo.delete();
+                    promise.resolve(null);
+                }
+                return;
+            }
             if (requestCode != PICK_REQUEST || pickPromise == null) return;
             Promise promise = pickPromise;
             pickPromise = null;
@@ -94,6 +113,16 @@ public class FileModule extends ReactContextBaseJavaModule {
     /** Pemilih dokumen sistem (boleh lebih dari satu); tidak butuh izin penyimpanan. */
     @ReactMethod
     public void pickFiles(Promise promise) {
+        launchPicker(new String[] {"*/*"}, promise);
+    }
+
+    /** Pemilih foto dan video dari galeri (tetap lewat pemilih dokumen sistem, tanpa izin penyimpanan). */
+    @ReactMethod
+    public void pickMedia(Promise promise) {
+        launchPicker(new String[] {"image/*", "video/*"}, promise);
+    }
+
+    private void launchPicker(String[] types, Promise promise) {
         Activity activity = getCurrentActivity();
         if (activity == null) {
             promise.reject("no_activity", "Aplikasi belum siap");
@@ -102,9 +131,44 @@ public class FileModule extends ReactContextBaseJavaModule {
         pickPromise = promise;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("*/*")
+            .setType(types.length == 1 ? types[0] : "*/*")
             .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        if (types.length > 1) intent.putExtra(Intent.EXTRA_MIME_TYPES, types);
         activity.startActivityForResult(intent, PICK_REQUEST);
+    }
+
+    /**
+     * Ambil foto dengan aplikasi kamera sistem; hasilnya ditulis ke cache privat (folder "shared", via FileProvider) dan
+     * dikembalikan seperti file biasa, atau null bila dibatalkan. Bila kamera butuh izin (CAMERA dideklarasikan oleh
+     * pustaka lain), error "camera_permission" meminta JS menanyakan izinnya lalu mencoba lagi.
+     */
+    @ReactMethod
+    public void takePhoto(Promise promise) {
+        Activity activity = getCurrentActivity();
+        if (activity == null) {
+            promise.reject("no_activity", "Aplikasi belum siap");
+            return;
+        }
+        try {
+            File dir = new File(getReactApplicationContext().getCacheDir(), "shared");
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IllegalStateException("Folder sementara gagal dibuat");
+            File photo = new File(dir, "foto-" + System.currentTimeMillis() + ".jpg");
+            Uri output = FileProvider.getUriForFile(getReactApplicationContext(),
+                getReactApplicationContext().getPackageName() + ".updates", photo);
+            Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                .putExtra(MediaStore.EXTRA_OUTPUT, output)
+                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            intent.setClipData(ClipData.newRawUri("foto", output));
+            cameraFile = photo;
+            cameraPromise = promise;
+            activity.startActivityForResult(intent, CAMERA_REQUEST);
+        } catch (SecurityException e) {
+            cameraPromise = null;
+            promise.reject("camera_permission", "Izin kamera dibutuhkan", e);
+        } catch (Exception e) {
+            cameraPromise = null;
+            promise.reject("camera_error", "Kamera tidak bisa dibuka: " + e.getMessage(), e);
+        }
     }
 
     /**
@@ -228,15 +292,19 @@ public class FileModule extends ReactContextBaseJavaModule {
 
     /**
      * Hapus file sementara hasil downloadToCache (mis. pratinjau gambar) supaya hasil dekripsi tidak tertinggal di cache.
-     * Hanya file di dalam folder cache "voice" yang boleh dihapus (path dikanonikalkan: cegah path traversal,
+     * Hanya file di dalam folder cache "voice" dan "shared" yang boleh dihapus (path dikanonikalkan: cegah path traversal,
      * OWASP ASVS V12.3.1). Hasil: true bila terhapus.
      */
     @ReactMethod
     public void deleteCached(String path, Promise promise) {
         try {
-            File dir = new File(getReactApplicationContext().getCacheDir(), "voice").getCanonicalFile();
             File target = new File(path).getCanonicalFile();
-            promise.resolve(target.getPath().startsWith(dir.getPath() + File.separator) && target.delete());
+            boolean allowed = false;
+            for (String folder : new String[] {"voice", "shared"}) {
+                File dir = new File(getReactApplicationContext().getCacheDir(), folder).getCanonicalFile();
+                allowed |= target.getPath().startsWith(dir.getPath() + File.separator);
+            }
+            promise.resolve(allowed && target.delete());
         } catch (Exception e) {
             promise.resolve(false);
         }
@@ -334,6 +402,7 @@ public class FileModule extends ReactContextBaseJavaModule {
     private WritableMap describe(Uri uri) {
         WritableMap map = Arguments.createMap();
         map.putString("uri", uri.toString());
+        if ("file".equals(uri.getScheme())) return describeCacheFile(uri, map);
         String name = "dokumen";
         double size = -1;
         try (Cursor cursor = getReactApplicationContext().getContentResolver().query(uri, null, null, null, null)) {
@@ -349,6 +418,28 @@ public class FileModule extends ReactContextBaseJavaModule {
         map.putDouble("size", size);
         map.putString("mime", mime == null ? "application/octet-stream" : mime);
         return map;
+    }
+
+    /**
+     * Berkas file:// hanya diterima bila berada di dalam cache privat aplikasi (path dikanonikalkan, OWASP ASVS V12.3.1):
+     * dipakai untuk hasil rekaman suara dan salinan "Bagikan ke seru24".
+     */
+    private WritableMap describeCacheFile(Uri uri, WritableMap map) {
+        try {
+            File cache = getReactApplicationContext().getCacheDir().getCanonicalFile();
+            File file = new File(uri.getPath()).getCanonicalFile();
+            if (!file.getPath().startsWith(cache.getPath() + File.separator) || !file.isFile()) {
+                throw new IllegalArgumentException("Lokasi file tidak diizinkan");
+            }
+            String ext = MimeTypeMap.getFileExtensionFromUrl(file.getName());
+            String mime = ext == null ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase());
+            map.putString("name", file.getName());
+            map.putDouble("size", file.length());
+            map.putString("mime", mime == null ? "application/octet-stream" : mime);
+            return map;
+        } catch (java.io.IOException e) {
+            throw new IllegalArgumentException("Lokasi file tidak diizinkan");
+        }
     }
 
     private long sizeOf(Uri uri) {

@@ -19,6 +19,7 @@ import {
 } from '#shared/chat-core'
 import { MAX_PINS, addPin, canPin, parsePins, pinsNewestFirst, pinsStorageKey, prunePins, removePin } from '#shared/pin-core'
 import { createConversationPresence, type PeerPresence } from '#shared/presence-core'
+import type { ForwardPayload } from '#shared/forward-core'
 import { createCallController, type CallEndReason, type CallPhase } from '#shared/call-core'
 import { CALL_QUALITIES, callQualityKey, callQualityOption, parseCallQuality, type CallQuality } from '#shared/call-quality-core'
 import { searchMessages } from '#shared/search-core'
@@ -1047,6 +1048,16 @@ const goToMessage = async (key: string) => {
   }, 1800)
 }
 
+// teruskan pesan (teks atau file) ke chat/grup lain
+const forwardOpen = ref(false)
+const forwardPayload = ref<ForwardPayload | null>(null)
+const openForward = (b: Bubble) => {
+  const payload: ForwardPayload | null = b.file ? { file: b.file } : b.text ? { text: b.text } : null
+  if (!payload) return
+  forwardPayload.value = payload
+  forwardOpen.value = true
+}
+
 const startReply = (b: Bubble) => {
   replyingTo.value = b
   nextTick(() => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus())
@@ -1267,6 +1278,16 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8L5 13l5 5" /><path d="M5 13h9a5 5 0 0 1 5 5" /></svg>
           </button>
           <button
+            v-if="b.id && !b.pending && !b.deleted && (b.file || b.text)"
+            type="button"
+            class="icon-fwd"
+            aria-label="Teruskan pesan"
+            title="Teruskan"
+            @click="openForward(b)"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 8l5 5-5 5" /><path d="M19 13h-9a5 5 0 0 0-5 5" /></svg>
+          </button>
+          <button
             v-if="b.mine && b.id && !b.deleted"
             type="button"
             class="icon-del"
@@ -1360,6 +1381,7 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="M13 6l6 6-6 6" /></svg>
       </button>
     </form>
+    <ForwardDialog :open="forwardOpen" :payload="forwardPayload" @close="forwardOpen = false" />
     <div v-if="scheduleOpen" class="schedule-backdrop" @click.self="scheduleOpen = false" @keydown.esc="scheduleOpen = false">
       <div class="schedule-card" role="dialog" aria-modal="true" aria-labelledby="schedule-title">
         <h2 id="schedule-title">Jadwalkan pesan</h2>
@@ -1493,7 +1515,7 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
 .foot .muted { font-size: 11px; }
 /* tombol balas/hapus mengambang di samping gelembung (muncul saat disorot) agar tidak menggeser jam */
 .bubble { position: relative; }
-.icon-del, .icon-reply {
+.icon-del, .icon-reply, .icon-fwd {
   position: absolute;
   top: 50%;
   display: grid;
@@ -1514,8 +1536,11 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
 .bubble:not(.mine) .icon-reply { left: 100%; border-left-width: 6px; }
 .bubble.mine .icon-reply { right: 100%; border-right-width: 6px; }
 .bubble.mine .icon-del { right: calc(100% + 30px); }
-.bubble:hover .icon-del, .bubble:hover .icon-reply, .icon-del:focus-visible, .icon-reply:focus-visible { opacity: 1; }
-@media (hover: none) { .icon-del, .icon-reply { opacity: .7; } }
+.bubble:not(.mine) .icon-fwd { left: calc(100% + 30px); }
+.bubble.mine .icon-fwd { right: calc(100% + 60px); }
+.bubble:hover .icon-del, .bubble:hover .icon-reply, .bubble:hover .icon-fwd, .icon-del:focus-visible, .icon-reply:focus-visible, .icon-fwd:focus-visible { opacity: 1; }
+@media (hover: none) { .icon-del, .icon-reply, .icon-fwd { opacity: .7; } }
+.icon-fwd:hover { color: var(--accent); background-color: color-mix(in srgb, var(--accent) 12%, transparent); }
 .icon-del:hover { color: var(--danger); background-color: color-mix(in srgb, var(--danger) 10%, transparent); }
 .icon-reply:hover { color: var(--accent); background-color: color-mix(in srgb, var(--accent) 12%, transparent); }
 .ticks { font-size: 12px; letter-spacing: -3px; color: var(--muted); margin-right: 2px; }

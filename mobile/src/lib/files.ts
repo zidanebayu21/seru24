@@ -1,4 +1,4 @@
-import { DeviceEventEmitter, NativeModules } from 'react-native';
+import { DeviceEventEmitter, NativeModules, PermissionsAndroid } from 'react-native';
 import {
   FILE_TAG_BYTES,
   MAX_FILE_BYTES,
@@ -21,6 +21,8 @@ export interface PickedFile {
 
 interface NativeFilesModule {
   pickFiles: () => Promise<PickedFile[]>;
+  pickMedia: () => Promise<PickedFile[]>;
+  takePhoto: () => Promise<PickedFile | null>;
   encryptAndUpload: (uri: string, id: string, apiBase: string, token: string) => Promise<{ key: string; iv: string }>;
   downloadAndSave: (
     id: string, apiBase: string, token: string, key: string, iv: string, name: string, mime: string, size: number,
@@ -61,6 +63,26 @@ const withProgress = async <T>(id: string, onProgress: Progress | undefined, run
 };
 
 export const pickFiles = (): Promise<PickedFile[]> => requireNative().pickFiles();
+
+/** Foto dan video dari galeri. */
+export const pickMedia = (): Promise<PickedFile[]> => requireNative().pickMedia();
+
+/** Ambil foto dengan kamera sistem; null bila dibatalkan. Izin kamera ditanyakan bila sistem memintanya. */
+export const takePhoto = async (): Promise<PickedFile | null> => {
+  const files = requireNative();
+  try {
+    return await files.takePhoto();
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'camera_permission') throw error;
+    const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.CAMERA, {
+      title: 'Izin kamera',
+      message: 'seru24 memakai kamera untuk mengambil foto yang Anda kirim.',
+      buttonPositive: 'Izinkan',
+    });
+    if (granted !== PermissionsAndroid.RESULTS.GRANTED) throw new Error('Izin kamera ditolak. Aktifkan di Pengaturan > Aplikasi > seru24.');
+    return files.takePhoto();
+  }
+};
 
 export const saveTextToDownloads = (name: string, text: string) => requireNative().saveTextToDownloads(name, text);
 

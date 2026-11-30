@@ -70,7 +70,7 @@ import { account, deleteRemoteFile, e2ee, inbox, isOnline, openConversationPrese
 import { isNetworkError } from '../../../web/shared/session-core';
 import { onQueuedSent, queueMessage, queuedFor, type QueuedMessage } from '../lib/outbox';
 import type { PeerPresence } from '../../../web/shared/presence-core';
-import { downloadFile, findSavedFile, openSavedFile, pickFiles, uploadFile, type PickedFile } from '../lib/files';
+import { deleteCachedFile, downloadFile, findSavedFile, openSavedFile, uploadFile, type PickedFile } from '../lib/files';
 import { notifyMessageSent } from '../lib/notify';
 import { onVoiceState, pauseVoice, playVoice, resumeVoice, stopVoice, type VoiceState } from '../lib/audio';
 import { useDraft } from '../lib/draft';
@@ -78,7 +78,14 @@ import { Button } from '../components/Button';
 import { CallBar } from '../components/CallBar';
 import { callQualityOption } from '../../../web/shared/call-quality-core';
 import { useVoiceCall } from '../lib/useVoiceCall';
+import { AttachMenu, type AttachKind } from '../components/AttachMenu';
+import { ForwardSheet } from '../components/ForwardSheet';
+import { discardIfTemporary, pickAttachments } from '../lib/attach';
+import type { ForwardPayload } from '../../../web/shared/forward-core';
+import { RecordingBar } from '../components/RecordingBar';
+import { clearShared, type PendingShare } from '../lib/share';
 import { ScheduleSheet } from '../components/ScheduleSheet';
+import { useVoiceRecorder } from '../lib/useVoiceRecorder';
 import { MenuItem, PopupMenu } from '../components/PopupMenu';
 import { colors, themed, ui } from '../theme';
 
@@ -135,10 +142,12 @@ const queuedAsMessage = (item: QueuedMessage, myId: string | null): ChatMessage 
 
 interface Props {
   conversation: Conversation;
+  /** Isi "Bagikan ke seru24" untuk dikirim dari layar ini: teks jadi draf, file langsung diunggah. */
+  share?: PendingShare;
   onBack: () => void;
 }
 
-export const ChatScreen = ({ conversation: initial, onBack }: Props) => {
+export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
   const [conversation, setConversation] = useState(initial);
   const [bubbles, setBubbles] = useState<Bubble[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -153,6 +162,8 @@ export const ChatScreen = ({ conversation: initial, onBack }: Props) => {
   const [error, setError] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
   const [actionsFor, setActionsFor] = useState<Bubble | null>(null);
+  const [forwardPayload, setForwardPayload] = useState<ForwardPayload | null>(null);
+  const [attachOpen, setAttachOpen] = useState(false);
 
   // cari pesan: hanya di HP (cache lokal yang didekripsi di memori), tidak pernah memanggil server
   const [searchOpen, setSearchOpen] = useState(false);
@@ -738,8 +749,8 @@ export const ChatScreen = ({ conversation: initial, onBack }: Props) => {
   };
 
   /** Dokumen dikirim satu per satu: enkripsi + unggah per potongan, lalu pesan berisi kunci file (E2EE). */
-  const sendFile = async (picked: PickedFile) => {
-    let key = addLocalBubble(`📎 ${safeFileName(picked.name)}`);
+  const sendFile = async (picked: PickedFile, label?: string) => {
+    let key = addLocalBubble(label ?? `📎 ${safeFileName(picked.name)}`);
     let uploaded: FileMessageBody | null = null;
     try {
       updateBubble(key, { progress: 'Mengenkripsi…' });
@@ -765,13 +776,39 @@ export const ChatScreen = ({ conversation: initial, onBack }: Props) => {
     if (uploaded && (!sent || sent.failed)) deleteRemoteFile(uploaded.id).catch(() => undefined);
   };
 
-  const attachFiles = async () => {
+  // pesan suara: direkam di HP, dikirim lewat jalur dokumen terenkripsi yang sama
+  const recorder = useVoiceRecorder(file => sendFile(file, '🎤 Pesan suara'), setError);
+
+  // isi "Bagikan ke seru24": teks menjadi draf (pengguna menekan kirim), file diunggah satu per satu lalu salinannya dihapus
+  useEffect(() => {
+    if (!share) return;
+    if (share.text) setDraft(share.text.slice(0, MAX_TEXT_LENGTH));
+    if (share.skipped > 0) setError(`${share.skipped} file dilewati (terlalu besar atau tidak terbaca)`);
+    void (async () => {
+      for (const file of share.files) {
+        await sendFile(file);
+        void deleteCachedFile(file.uri.replace(/^file:\/\//, ''));
+      }
+      void clearShared();
+    })();
+    // hanya sekali saat layar dibuka dari "Bagikan"
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const attachFiles = async (kind: AttachKind) => {
     setError('');
-    const picked = await pickFiles().catch(() => [] as PickedFile[]);
-    // file di atas batas tidak dibuat sebagai pesan (tidak bisa dihapus dari daftar): cukup popup
-    const { allowed, message } = splitByFileLimit(picked);
-    if (message) Alert.alert('File terlalu besar', message);
-    for (const file of allowed) await sendFile(file);
+    try {
+      const picked = await pickAttachments(kind);
+      // file di atas batas tidak dibuat sebagai pesan (tidak bisa dihapus dari daftar): cukup popup
+      const { allowed, message } = splitByFileLimit(picked);
+      if (message) Alert.alert('File terlalu besar', message);
+      for (const file of allowed) {
+        await sendFile(file);
+        discardIfTemporary(file);
+      }
+    } catch (e) {
+      setError(e instanceof Error && e.message ? e.message : 'Lampiran gagal diambil');
+    }
   };
 
   /** Sudah tersimpan di HP: langsung buka; bila filenya sudah dihapus dari HP, unduh ulang. */
@@ -1115,6 +1152,16 @@ export const ChatScreen = ({ conversation: initial, onBack }: Props) => {
             if (target) setReplyingTo(target);
           }}
         />
+        {actionsFor && (actionsFor.file || actionsFor.text) ? (
+          <MenuItem
+            label="Teruskan"
+            onPress={() => {
+              const target = actionsFor;
+              setActionsFor(null);
+              if (target) setForwardPayload(target.file ? { file: target.file } : target.text ? { text: target.text } : null);
+            }}
+          />
+        ) : null}
         <MenuItem
           label={actionsFor && pins.includes(actionsFor.key) ? 'Lepas pin' : canPin(pins) ? 'Sematkan' : `Sematkan (penuh, maks ${MAX_PINS})`}
           disabled={!actionsFor || (!pins.includes(actionsFor.key) && !canPin(pins))}
@@ -1315,13 +1362,18 @@ export const ChatScreen = ({ conversation: initial, onBack }: Props) => {
           </Pressable>
         </View>
       ) : null}
+      {recorder.recording ? (
+        <View style={styles.composer}>
+          <RecordingBar seconds={recorder.seconds} onCancel={recorder.cancel} onSend={() => void recorder.finish()} />
+        </View>
+      ) : (
       <View style={styles.composer}>
         <View style={styles.composerPill}>
           <Pressable
-            onPress={attachFiles}
+            onPress={() => setAttachOpen(true)}
             disabled={cannotSend}
             accessibilityRole="button"
-            accessibilityLabel="Kirim dokumen (maks 50 MB per file)"
+            accessibilityLabel="Lampirkan file, foto, atau kamera (maks 50 MB per file)"
             hitSlop={6}
             style={[styles.roundButton, { opacity: cannotSend ? 0.4 : 1 }]}>
             <Text style={{ fontSize: 26, lineHeight: 28, color: colors.muted }}>+</Text>
@@ -1336,19 +1388,33 @@ export const ChatScreen = ({ conversation: initial, onBack }: Props) => {
             editable={!cannotSend}
             maxLength={MAX_TEXT_LENGTH}
           />
-          <Pressable
-            onPress={send}
-            onLongPress={openSchedule}
-            delayLongPress={450}
-            disabled={!draft.trim() || cannotSend}
-            accessibilityRole="button"
-            accessibilityLabel="Kirim pesan"
-            accessibilityHint="Tekan lama untuk jadwalkan"
-            style={[styles.roundButton, styles.sendButton, { opacity: !draft.trim() || cannotSend ? 0.4 : 1 }]}>
-            <Text style={{ fontSize: 20, lineHeight: 22, color: colors.accentText, fontWeight: '700' }}>↑</Text>
-          </Pressable>
+          {!draft.trim() && recorder.available ? (
+            <Pressable
+              onPress={() => void recorder.start()}
+              disabled={cannotSend}
+              accessibilityRole="button"
+              accessibilityLabel="Rekam pesan suara"
+              style={[styles.roundButton, styles.sendButton, { opacity: cannotSend ? 0.4 : 1 }]}>
+              <Text style={{ fontSize: 18, lineHeight: 22, color: colors.accentText }}>🎤</Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              onPress={send}
+              onLongPress={openSchedule}
+              delayLongPress={450}
+              disabled={!draft.trim() || cannotSend}
+              accessibilityRole="button"
+              accessibilityLabel="Kirim pesan"
+              accessibilityHint="Tekan lama untuk jadwalkan"
+              style={[styles.roundButton, styles.sendButton, { opacity: !draft.trim() || cannotSend ? 0.4 : 1 }]}>
+              <Text style={{ fontSize: 20, lineHeight: 22, color: colors.accentText, fontWeight: '700' }}>↑</Text>
+            </Pressable>
+          )}
         </View>
       </View>
+      )}
+      <ForwardSheet payload={forwardPayload} onClose={() => setForwardPayload(null)} />
+      <AttachMenu open={attachOpen} onClose={() => setAttachOpen(false)} onPick={kind => void attachFiles(kind)} />
       <ScheduleSheet
         open={scheduleOpen}
         busy={scheduleBusy}

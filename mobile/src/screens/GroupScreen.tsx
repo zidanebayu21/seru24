@@ -14,17 +14,27 @@ import { openGroupChat, type GroupChatSnapshot, type GroupLine } from '../lib/gr
 import { useDraft } from '../lib/draft';
 import { Button } from '../components/Button';
 import { FileCard } from '../components/FileCard';
+import { AttachMenu, type AttachKind } from '../components/AttachMenu';
+import { ForwardSheet } from '../components/ForwardSheet';
+import { discardIfTemporary, pickAttachments } from '../lib/attach';
+import { MenuItem, PopupMenu } from '../components/PopupMenu';
+import { RecordingBar } from '../components/RecordingBar';
+import { clearShared, type PendingShare } from '../lib/share';
+import type { ForwardPayload } from '../../../web/shared/forward-core';
 import { UserSuggest } from '../components/UserSuggest';
+import { useVoiceRecorder } from '../lib/useVoiceRecorder';
 import { ImagePreview, releaseImagePreviews } from '../components/ImagePreview';
 import { ScheduleSheet } from '../components/ScheduleSheet';
 import { VoiceBubble } from '../components/VoiceBubble';
 import { onVoiceState, pauseVoice, playVoice, resumeVoice, stopVoice, type VoiceState } from '../lib/audio';
-import { downloadFile, findSavedFile, openSavedFile, pickFiles, uploadFile, type PickedFile } from '../lib/files';
+import { deleteCachedFile, downloadFile, findSavedFile, openSavedFile, uploadFile, type PickedFile } from '../lib/files';
 import { colors, themed, ui } from '../theme';
 
 interface Props {
   groupId: string;
   onBack: () => void;
+  /** Isi "Bagikan ke seru24" untuk dikirim dari layar ini: teks jadi draf, file langsung diunggah. */
+  share?: PendingShare;
 }
 
 const GROUP_ERRORS: Record<string, string> = {
@@ -60,7 +70,7 @@ interface DownloadState {
 
 const SAVED_NOTE = 'Tersimpan di Download/seru24';
 
-export const GroupScreen = ({ groupId, onBack }: Props) => {
+export const GroupScreen = ({ groupId, onBack, share }: Props) => {
   const [group, setGroup] = useState<GroupSummary | null>(null);
   const [title, setTitle] = useState('Grup');
   const [members, setMembers] = useState<GroupMember[]>([]);
@@ -68,6 +78,9 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   const [snap, setSnap] = useState<GroupChatSnapshot>(EMPTY);
   const [draft, setDraft] = useState('');
   const [voice, setVoice] = useState<VoiceState | null>(null);
+  const [actionsFor, setActionsFor] = useState<GroupLine | null>(null);
+  const [forwardPayload, setForwardPayload] = useState<ForwardPayload | null>(null);
+  const [attachOpen, setAttachOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [scheduleError, setScheduleError] = useState('');
@@ -259,14 +272,8 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   });
 
   /** Dokumen dikirim satu per satu: enkripsi + unggah per potongan, lalu pesan berisi kunci file (terenkripsi grup). */
-  const attachFiles = async () => {
-    if (!groupRef.current) return;
-    if (!isOnline()) {
-      setError('Butuh koneksi untuk mengirim dokumen');
-      return;
-    }
-    setError('');
-    const picked = await pickFiles().catch(() => [] as PickedFile[]);
+  const sendPickedFiles = async (picked: PickedFile[], label?: string) => {
+    if (!groupRef.current || picked.length === 0) return;
     const { allowed, message } = splitByFileLimit(picked);
     if (message) Alert.alert('File terlalu besar', message);
     const replyTo = replyingTo?.id ?? null;
@@ -277,12 +284,46 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
         const meter = createTransferMeter('Mengunggah');
         onProgress('Mengenkripsi…');
         return uploadFile(groupId, file, (done, total) => onProgress(meter(done, total).label));
-      }, replyTo, isVoiceFile({ mime: file.mime }) ? '🎤 Pesan suara' : undefined);
+      }, replyTo, label ?? (isVoiceFile({ mime: file.mime }) ? '🎤 Pesan suara' : undefined));
       scrollToEnd();
       await sending;
     }
     scrollToEnd();
   };
+
+  const attachFiles = async (kind: AttachKind) => {
+    if (!groupRef.current) return;
+    if (!isOnline()) {
+      setError('Butuh koneksi untuk mengirim dokumen');
+      return;
+    }
+    setError('');
+    try {
+      const picked = await pickAttachments(kind);
+      await sendPickedFiles(picked);
+      picked.forEach(discardIfTemporary);
+    } catch (e) {
+      setError(e instanceof Error && e.message ? e.message : 'Lampiran gagal diambil');
+    }
+  };
+
+  // pesan suara: direkam di HP, dikirim lewat jalur dokumen terenkripsi yang sama
+  const recorder = useVoiceRecorder(file => sendPickedFiles([file], '🎤 Pesan suara'), setError);
+
+  // isi "Bagikan ke seru24": diproses sekali begitu info grup siap; teks jadi draf, file diunggah lalu salinannya dihapus
+  const shareHandled = useRef(false);
+  useEffect(() => {
+    if (!share || shareHandled.current || !group) return;
+    shareHandled.current = true;
+    if (share.text) setDraft(share.text.slice(0, MAX_TEXT_LENGTH));
+    if (share.skipped > 0) setError(`${share.skipped} file dilewati (terlalu besar atau tidak terbaca)`);
+    void (async () => {
+      await sendPickedFiles(share.files);
+      share.files.forEach(file => void deleteCachedFile(file.uri.replace(/^file:\/\//, '')));
+      void clearShared();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [group]);
 
   const patchDownload = (key: string, patch: Partial<DownloadState>) =>
     setDownloads(current => ({ ...current, [key]: { ...(current[key] ?? { progress: '', savedUri: null }), ...patch } }));
@@ -317,29 +358,14 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
 
   const showActions = (line: GroupLine) => {
     if (!line.id || line.pending || line.deleted) return;
-    const pinned = snap.pinKeys.includes(line.key);
-    const actions = [
-      { text: 'Balas', onPress: () => setReplyingTo(line) },
-      ...(pinned || !snap.pinFull
-        ? [{ text: pinned ? 'Lepas pin' : 'Sematkan', onPress: () => void chat.togglePin(line.key) }]
-        : []),
-      ...(line.mine
-        ? [
-            {
-              text: 'Hapus',
-              style: 'destructive' as const,
-              onPress: () =>
-                Alert.alert('Hapus pesan?', 'Berlaku untuk semua anggota dan tidak bisa dibatalkan.', [
-                  { text: 'Batal', style: 'cancel' },
-                  { text: 'Hapus', style: 'destructive', onPress: () => void chat.remove(line.key).then(ok => (ok ? undefined : setError('Pesan gagal dihapus'))) },
-                ]),
-            },
-          ]
-        : []),
-      { text: 'Tutup', style: 'cancel' as const },
-    ];
-    Alert.alert('Pesan', line.text ? replySnippet(line) : undefined, actions);
+    setActionsFor(line);
   };
+
+  const confirmRemove = (line: GroupLine) =>
+    Alert.alert('Hapus pesan?', 'Berlaku untuk semua anggota dan tidak bisa dibatalkan.', [
+      { text: 'Batal', style: 'cancel' },
+      { text: 'Hapus', style: 'destructive', onPress: () => void chat.remove(line.key).then(ok => (ok ? undefined : setError('Pesan gagal dihapus'))) },
+    ]);
 
   const confirmClear = () =>
     Alert.alert('Hapus riwayat grup?', 'Hanya di HP ini. Pesan di server dan di perangkat lain tidak ikut terhapus.', [
@@ -700,6 +726,48 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
           <Button label="✕" variant="plain" onPress={() => cancelScheduled(item.row.id)} />
         </View>
       ))}
+      <PopupMenu open={actionsFor !== null} onClose={() => setActionsFor(null)}>
+        <MenuItem
+          label="Balas"
+          onPress={() => {
+            const target = actionsFor;
+            setActionsFor(null);
+            if (target) setReplyingTo(target);
+          }}
+        />
+        {actionsFor && (actionsFor.file || actionsFor.text) ? (
+          <MenuItem
+            label="Teruskan"
+            onPress={() => {
+              const target = actionsFor;
+              setActionsFor(null);
+              if (target) setForwardPayload(target.file ? { file: target.file } : target.text ? { text: target.text } : null);
+            }}
+          />
+        ) : null}
+        <MenuItem
+          label={actionsFor && snap.pinKeys.includes(actionsFor.key) ? 'Lepas pin' : snap.pinFull ? 'Sematkan (penuh)' : 'Sematkan'}
+          disabled={!actionsFor || (!snap.pinKeys.includes(actionsFor.key) && snap.pinFull)}
+          onPress={() => {
+            const target = actionsFor;
+            setActionsFor(null);
+            if (target) void chat.togglePin(target.key);
+          }}
+        />
+        {actionsFor?.mine ? (
+          <MenuItem
+            label="Hapus pesan"
+            danger
+            onPress={() => {
+              const target = actionsFor;
+              setActionsFor(null);
+              if (target) confirmRemove(target);
+            }}
+          />
+        ) : null}
+      </PopupMenu>
+      <ForwardSheet payload={forwardPayload} onClose={() => setForwardPayload(null)} />
+      <AttachMenu open={attachOpen} onClose={() => setAttachOpen(false)} onPick={kind => void attachFiles(kind)} />
       <ScheduleSheet
         open={scheduleOpen}
         busy={scheduleBusy}
@@ -708,8 +776,11 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
         onPick={at => void confirmSchedule(at)}
         onInvalid={setScheduleError}
       />
+      {recorder.recording ? (
+        <RecordingBar seconds={recorder.seconds} onCancel={recorder.cancel} onSend={() => void recorder.finish()} />
+      ) : (
       <View style={ui.row}>
-        <Button label="📎" variant="plain" disabled={!online} onPress={() => void attachFiles()} />
+        <Button label="📎" variant="plain" disabled={!online} onPress={() => setAttachOpen(true)} />
         <TextInput
           style={[ui.input, styles.grow]}
           value={draft}
@@ -721,8 +792,13 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
           accessibilityLabel="Pesan"
         />
         {draft.trim() ? <Button label="⏰" variant="plain" onPress={openSchedule} /> : null}
-        <Button label="Kirim" onPress={() => void send()} disabled={!draft.trim()} />
+        {!draft.trim() && recorder.available ? (
+          <Button label="🎤" disabled={!online} onPress={() => void recorder.start()} />
+        ) : (
+          <Button label="Kirim" onPress={() => void send()} disabled={!draft.trim()} />
+        )}
       </View>
+      )}
     </KeyboardAvoidingView>
   );
 };
