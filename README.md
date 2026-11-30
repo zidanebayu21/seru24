@@ -96,7 +96,8 @@ Rancangan lengkap: [doc/group.md](doc/group.md).
 - **Migrasi (berurutan, dijalankan manual oleh pemilik proyek):**
   1. `20261130100000_seru24_groups.sql`, `20261130110000_seru24_group_client_id.sql`, `20261130120000_seru24_group_offline_column_fix.sql`: sudah dijalankan.
   2. `20261130130000_seru24_group_receipts_push.sql`: sudah dijalankan. Menambah `seru24_group_read_seqs` (centang dua), siaran `read` untuk grup di `seru24_mark_read`, dan target push grup di `seru24_push_targets_for_message` (endpoint `/api/push/notify` tidak berubah). Jangan jalankan `20261120100000_seru24_offline_sent_at.sql` sesudahnya tanpa mengulang bagian 4 migrasi grup: file itu menimpa `broadcast_message` dan `seru24_get_messages`.
-  3. `20261130140000_seru24_group_files.sql`: **belum dijalankan.** `seru24_file_begin` mengenal grup (keanggotaan, bukan lawan bicara) dan `seru24_send_group_message` menerima `p_kind` ('text' | 'file') + `p_attachment_id` (fungsi lama di-drop lalu dibuat ulang, hak akses diberikan lagi). Tanpa ini tombol 📎 di grup akan ditolak server (`unavailable`); teks tetap jalan. Endpoint Nitro `/api/files/*` tidak berubah.
+  3. `20261130140000_seru24_group_files.sql`: sudah dijalankan. `seru24_file_begin` mengenal grup (keanggotaan, bukan lawan bicara) dan `seru24_send_group_message` menerima `p_kind` ('text' | 'file') + `p_attachment_id` (fungsi lama di-drop lalu dibuat ulang, hak akses diberikan lagi). Endpoint Nitro `/api/files/*` tidak berubah.
+  4. `20261130150000_seru24_signup_ip_limit.sql`: **belum dijalankan.** Batas pendaftaran **3 akun per 24 jam per IP** (jendela bergulir). Tabel `seru24.signup_ip_log` menyimpan HMAC IP (bukan IP mentah; IPv6 per /64), dihapus setelah 7 hari; fungsi `seru24_signup_ip_reserve/release` hanya untuk `service_role` dan dipanggil `/api/auth/register` (slot dilepas bila pendaftaran ditolak). Sebelum migrasi dijalankan, server melewati pembatas dengan peringatan di log (hanya bila fungsinya belum ada); setelah itu berlaku penuh. Bukan bagian grup, tapi memakai urutan migrasi yang sama.
 - **Kode (hanya web Nuxt dan mobile React Native; jangan sentuh `mobile-rust/`):**
   - `web/shared/group-crypto.ts`: envelope (X25519 + HKDF + AES-256-GCM), `key_check` (HMAC-SHA256), kunci pesan dan nama per epoch.
   - `web/shared/group-core.ts`: orkestrasi grup (buat, buka envelope + cek `key_check`, undang, keluarkan + rotasi, link undangan, ganti nama).
@@ -104,15 +105,17 @@ Rancangan lengkap: [doc/group.md](doc/group.md).
   - Web: `utils/groups.ts`, `utils/groupChat.ts`, halaman `pages/grup/baru.vue`, `[id].vue`, `gabung.vue`, daftar grup di `pages/chats/index.vue`. Notifikasi web memilih rute lewat `conversationPath` (grup punya `key_epoch`).
   - Mobile: `groups` di `src/lib/core.ts`, `src/lib/groupChat.ts`, `screens/NewGroupScreen.tsx` (termasuk tempel link undangan), `screens/GroupScreen.tsx`, daftar grup di `ChatListScreen.tsx`.
   - Lampiran: `web/shared/draft-core.ts` (draf), `app/utils/draft.ts` + `app/components/FileCard.vue` (web), `src/lib/draft.ts` + `src/components/FileCard.tsx` (mobile); pesan `kind 'file'` membawa kunci file di dalam ciphertext grup, sama seperti chat 1-ke-1.
+  - TOFU anggota: `changedMemberKeys`/`trustMemberKey` di `group-core.ts`, catatan yang sama dengan chat 1-ke-1 (`seru24:tofu:<saya>:<pengguna>`). Kunci anggota yang berubah memblokir undang dan rotasi kunci sampai dipercayai, dan ditandai di layar.
+  - Status online/mengetik: `web/shared/group-presence-core.ts` (channel Realtime `conv:<id>` yang sama dengan chat 1-ke-1; policy memakai `is_member`, tanpa perubahan server).
+  - Link undangan: web menyimpan `/grup/gabung#token` di `sessionStorage` selama login (`middleware/auth.global.ts`, hanya path itu yang dipulihkan); mobile punya intent filter `https://seru24.vercel.app/grup/gabung` dan `App.tsx` mengisi kolom tempel. Tanpa `assetlinks.json` Android menanyakan aplikasi mana yang dipakai membuka link (belum otomatis).
   - Offline: group key terverifikasi disimpan lewat `keyCache` (`GroupKeyCache` di `group-core.ts`): Keychain/Keystore di mobile (satu entri per akun, dihapus saat keluar akun), IndexedDB ber-wrap key di web (store `group_keys`, DB versi 2). Daftar grup, judul, dan anggota juga di-cache di mobile.
   - Tes: `web/test/shared/group-crypto.test.ts`, `group-core.test.ts`, `group-chat-core.test.ts`.
 - **Sudah sama dengan chat 1-ke-1:** teks E2EE, muat pesan lama, cache lokal terenkripsi (tampil dari cache saat offline), balas, hapus pesan sendiri, pin, cari di perangkat, pemisah hari, centang baca, push, bersihkan riwayat lokal, laporkan anggota, pratinjau pesan terakhir di daftar chat, draf pesan (mobile: secure storage, web: sessionStorage), pesan lama terbaca tanpa jaringan (kunci grup tersimpan di perangkat), dan lampiran file/dokumen (setelah migrasi 140000; belum diuji ujung ke ujung).
 - **Belum sama (urutan yang disarankan):**
   1. Pesan suara dan pratinjau gambar di grup (dokumen sudah ada; `isVoiceFile` dan pemutar belum dipakai di layar grup), serta seret-lepas file di web.
   2. Pesan terjadwal (`seru24_schedule_message` memakai `peer_of`).
-  3. Antrean kirim saat offline di mobile (`queueMessage` saat ini hanya untuk chat 1-ke-1) dan status mengetik/online anggota.
-  4. Cek perubahan kunci anggota (TOFU) seperti di chat 1-ke-1.
-  5. Link undangan web yang tahan login (fragment `#token` bisa hilang saat dialihkan ke login) dan deep link di mobile.
+  3. Antrean kirim saat offline di mobile (`queueMessage` saat ini hanya untuk chat 1-ke-1); saat offline tombol 📎 dinonaktifkan dan teks gagal dengan pesan jelas.
+  4. `assetlinks.json` supaya link undangan langsung membuka aplikasi (butuh sidik jari SHA-256 sertifikat penandatangan APK).
 - **Belum diuji di database:** migrasi grup belum pernah lolos dry run lokal (lihat "Dry run migrasi" di bawah). Yang sudah dites: kripto dan pengendali dengan server palsu di memori (`npm test` web: 258 lolos, `npx jest` mobile: 52 lolos, `npm run build` web sukses). Layar grup mobile sudah dijalankan di emulator (kirim, pin, balas, draf, laporkan, offline); web dan lampiran file belum dijalankan.
 
 ## Alur kerja

@@ -8,6 +8,8 @@ import { colors, ui } from '../theme';
 interface Props {
   onBack: () => void;
   onOpenGroup: (groupId: string) => void;
+  /** Link undangan dari deep link; langsung terisi di kolom tempel. */
+  initialInvite?: string;
 }
 
 const CREATE_ERRORS: Record<string, string> = {
@@ -30,11 +32,11 @@ const tokenFrom = (input: string) => {
   return hash >= 0 ? text.slice(hash + 1) : text;
 };
 
-export const NewGroupScreen = ({ onBack, onOpenGroup }: Props) => {
+export const NewGroupScreen = ({ onBack, onOpenGroup, initialInvite }: Props) => {
   const [name, setName] = useState('');
   const [query, setQuery] = useState('');
   const [members, setMembers] = useState<FoundUser[]>([]);
-  const [link, setLink] = useState('');
+  const [link, setLink] = useState(initialInvite ?? '');
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
   const [busy, setBusy] = useState(false);

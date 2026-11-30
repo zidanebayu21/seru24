@@ -7,7 +7,8 @@ import type { GroupMember, GroupResult, GroupRole, GroupSummary } from '../../..
 import { MAX_PINS } from '../../../web/shared/pin-core';
 import { searchMessages } from '../../../web/shared/search-core';
 import { API_BASE_URL } from '../env';
-import { account, groups, inbox, readSetting, rpc, writeSetting } from '../lib/core';
+import { account, groups, inbox, isOnline, onOnlineChange, openGroupPresence, readSetting, rpc, writeSetting } from '../lib/core';
+import { EMPTY_GROUP_PRESENCE, groupPresenceLabel, type GroupPresence } from '../../../web/shared/group-presence-core';
 import { openGroupChat, type GroupChatSnapshot, type GroupLine } from '../lib/groupChat';
 import { useDraft } from '../lib/draft';
 import { Button } from '../components/Button';
@@ -60,6 +61,10 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   const [requests, setRequests] = useState<Array<{ user_id: string; username: string; display_name: string }>>([]);
   const [snap, setSnap] = useState<GroupChatSnapshot>(EMPTY);
   const [draft, setDraft] = useState('');
+  const [presenceState, setPresenceState] = useState<GroupPresence>(EMPTY_GROUP_PRESENCE);
+  const presenceRef = useRef<ReturnType<typeof openGroupPresence>>(null);
+  const [changedKeys, setChangedKeys] = useState<string[]>([]);
+  const [online, setOnlineState] = useState(isOnline());
   const [downloads, setDownloads] = useState<Record<string, DownloadState>>({});
   useDraft(groupId, draft, setDraft);
   const [replyingTo, setReplyingTo] = useState<GroupLine | null>(null);
@@ -92,6 +97,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     setTitle(name);
     const list = await groups.getMembers(groupId);
     setMembers(list);
+    setChangedKeys(await groups.changedMemberKeys(groupId).catch(() => []));
     // judul dan anggota terakhir disimpan di perangkat supaya grup yang pernah dibuka tampil lengkap tanpa jaringan
     void writeSetting(`group.meta.${account.me?.id}.${groupId}`, JSON.stringify({ title: name, members: list }));
     const admin = current.role === 'owner' || current.role === 'admin';
@@ -135,6 +141,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
         void loadInfo().then(list => chat.setMembers(list)).then(() => chat.resync()).catch(() => undefined);
         return;
       }
+      if (event === 'message_new' && typeof payload.sender_id === 'string') presenceRef.current?.clearTyping(payload.sender_id);
       void chat.onRealtime(event, payload).then(() => (stickRef.current && event === 'message_new' ? scrollToEnd() : undefined)).catch(() => undefined);
     });
     return () => {
@@ -158,9 +165,34 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     scrollToEnd();
   };
 
+  useEffect(() => onOnlineChange(setOnlineState), []);
+
+  // anggota yang online / mengetik (channel conv:<id>)
+  useEffect(() => {
+    presenceRef.current = openGroupPresence(groupId, setPresenceState);
+    return () => {
+      presenceRef.current?.close();
+      presenceRef.current = null;
+    };
+  }, [groupId]);
+
+  const onDraftChange = (text: string) => {
+    setDraft(text);
+    if (text) presenceRef.current?.notifyTyping();
+  };
+
+  const presenceLine = groupPresenceLabel(presenceState, userId => {
+    const member = members.find(m => m.user_id === userId);
+    return member ? member.display_name || `@${member.username}` : 'anggota';
+  });
+
   /** Dokumen dikirim satu per satu: enkripsi + unggah per potongan, lalu pesan berisi kunci file (terenkripsi grup). */
   const attachFiles = async () => {
     if (!groupRef.current) return;
+    if (!isOnline()) {
+      setError('Butuh koneksi untuk mengirim dokumen');
+      return;
+    }
     setError('');
     const picked = await pickFiles().catch(() => [] as PickedFile[]);
     const { allowed, message } = splitByFileLimit(picked);
@@ -384,7 +416,12 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
           <Pressable accessibilityRole="button" accessibilityLabel="Kembali" onPress={onBack}>
             <Text style={styles.back}>←</Text>
           </Pressable>
-          <Text numberOfLines={1} style={[styles.title, styles.grow]}>{title}</Text>
+          <View style={styles.grow}>
+            <Text numberOfLines={1} style={styles.title}>{title}</Text>
+            {presenceLine ? (
+              <Text numberOfLines={1} style={[ui.muted, presenceState.typingIds.length ? { color: colors.accent, fontStyle: 'italic' } : null]}>{presenceLine}</Text>
+            ) : null}
+          </View>
         </View>
         <Button label={searchOpen ? 'Tutup' : 'Cari'} variant="plain" onPress={() => (searchOpen ? closeSearch() : void openSearch())} />
         <Button label={panel ? 'Tutup' : 'Info'} variant="plain" onPress={() => setPanel(v => !v)} />
@@ -501,6 +538,22 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
         </View>
       ) : null}
 
+      {changedKeys.map(userId => {
+        const member = members.find(m => m.user_id === userId);
+        return (
+          <View key={userId} style={[ui.row, styles.replying]}>
+            <Text style={[ui.notice, styles.grow]}>
+              Kunci keamanan {member ? member.display_name || `@${member.username}` : 'seorang anggota'} berubah. Pastikan lewat jalur lain sebelum mempercayainya.
+            </Text>
+            <Button label="Percayai" variant="plain" busy={busy} onPress={() => void run(async () => {
+              await groups.trustMemberKey(userId);
+              setChangedKeys(await groups.changedMemberKeys(groupId));
+              return { ok: true };
+            }, 'Gagal mempercayai kunci', 'Kunci dipercayai')} />
+          </View>
+        );
+      })}
+
       <FlatList
         ref={listRef}
         style={styles.grow}
@@ -572,11 +625,11 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
         </View>
       ) : null}
       <View style={ui.row}>
-        <Button label="📎" variant="plain" onPress={() => void attachFiles()} />
+        <Button label="📎" variant="plain" disabled={!online} onPress={() => void attachFiles()} />
         <TextInput
           style={[ui.input, styles.grow]}
           value={draft}
-          onChangeText={setDraft}
+          onChangeText={onDraftChange}
           placeholder="Tulis pesan"
           placeholderTextColor={colors.muted}
           maxLength={MAX_TEXT_LENGTH}

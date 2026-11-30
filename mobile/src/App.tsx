@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, BackHandler, StatusBar, View } from 'react-native';
+import { ActivityIndicator, AppState, BackHandler, Linking, StatusBar, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import type { Conversation } from '../../web/shared/chat-core';
 import { loadCachedAccount, restoreSession, setRealtimeActive, type RestoreStatus } from './lib/core';
@@ -18,20 +18,48 @@ import { NearbyScreen } from './screens/NearbyScreen';
 import { colors, isDarkMode, loadTheme, onThemeChange, themeVersion, ui } from './theme';
 
 // boot = membaca profil tersimpan (sekejap, layar kosong); loading = belum pernah masuk di perangkat ini
-type Screen = { name: 'boot' } | { name: 'loading' } | { name: 'auth' } | { name: 'list' } | { name: 'chat'; conversation: Conversation } | { name: 'nearby' } | { name: 'nearbyChat'; userId: string } | { name: 'newGroup' } | { name: 'group'; groupId: string };
+type Screen = { name: 'boot' } | { name: 'loading' } | { name: 'auth' } | { name: 'list' } | { name: 'chat'; conversation: Conversation } | { name: 'nearby' } | { name: 'nearbyChat'; userId: string } | { name: 'newGroup'; invite?: string } | { name: 'group'; groupId: string };
 
 const RETRY_MS = 15_000;
+
+// Hanya link undangan grup yang dikenali (deep link dari intent filter AndroidManifest); URL lain diabaikan.
+const isInviteLink = (url: string | null | undefined): url is string => Boolean(url && /^https:\/\/[^/]+\/grup\/gabung#.+/.test(url));
 
 const App = () => {
   const [screen, setScreen] = useState<Screen>({ name: 'boot' });
   const activeConversation = useRef<string | null>(null);
   const [themeTick, setThemeTick] = useState(0);
+  const signedInRef = useRef(false);
+  const openPendingInvite = () => {
+    const invite = pendingInvite.current;
+    pendingInvite.current = null;
+    if (invite) setScreen({ name: 'newGroup', invite });
+  };
   const signedIn =
     screen.name === 'list' || screen.name === 'chat' || screen.name === 'nearby' || screen.name === 'nearbyChat' || screen.name === 'newGroup' || screen.name === 'group';
 
+  // Deep link undangan: bila belum masuk, disimpan dan dibuka setelah masuk.
+  const pendingInvite = useRef<string | null>(null);
+  useEffect(() => {
+    const open = (url: string | null | undefined) => {
+      if (!isInviteLink(url)) return;
+      pendingInvite.current = url;
+    };
+    void Linking.getInitialURL().then(open).catch(() => undefined);
+    const sub = Linking.addEventListener('url', ({ url }) => {
+      open(url);
+      if (signedInRef.current) openPendingInvite();
+    });
+    return () => sub.remove();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // keluar dari akun: siaran dekat ikut berhenti
   useEffect(() => {
+    signedInRef.current = signedIn;
     if (!signedIn) void stopRadar();
+    else openPendingInvite();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signedIn]);
 
   // Daftar chat dari cache lokal tampil seketika; sesi dan kunci dipulihkan di belakang.
@@ -150,7 +178,7 @@ const App = () => {
       case 'chat':
         return <ChatScreen conversation={screen.conversation} onBack={() => setScreen({ name: 'list' })} />;
       case 'newGroup':
-        return <NewGroupScreen onBack={() => setScreen({ name: 'list' })} onOpenGroup={groupId => setScreen({ name: 'group', groupId })} />;
+        return <NewGroupScreen key={screen.invite ?? "new"} initialInvite={screen.invite} onBack={() => setScreen({ name: 'list' })} onOpenGroup={groupId => setScreen({ name: 'group', groupId })} />;
       case 'group':
         return <GroupScreen groupId={screen.groupId} onBack={() => setScreen({ name: 'list' })} />;
     }

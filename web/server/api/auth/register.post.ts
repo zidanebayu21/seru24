@@ -66,10 +66,19 @@ export default defineSecureHandler(async (event, payload) => {
     },
   }
 
+  // maksimal 3 akun per 24 jam per IP; slot dilepas bila pendaftaran ditolak (email/username/password tidak valid)
+  const slot = await reserveSignupSlot(event)
   const skipConfirm = String(useRuntimeConfig(event).authSkipEmailConfirm) === 'true'
-  const { userId, session } = skipConfirm
-    ? await signUpWithoutEmailConfirmation(event, input)
-    : await signUpWithEmailConfirmation(event, input)
+  let created: { userId: string | null; session: Awaited<ReturnType<typeof signUpWithEmailConfirmation>>['session'] }
+  try {
+    created = skipConfirm
+      ? await signUpWithoutEmailConfirmation(event, input)
+      : await signUpWithEmailConfirmation(event, input)
+  } catch (error) {
+    await slot.release()
+    throw error
+  }
+  const { userId, session } = created
 
   if (userId) {
     await logAuthSuccess(event, 'register_success', userId, `Pendaftaran berhasil (@${input.metadata.username})`)

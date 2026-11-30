@@ -5,6 +5,7 @@ import { MAX_TEXT_LENGTH } from '#shared/crypto'
 import { createTransferMeter, splitByFileLimit } from '#shared/file-core'
 import { CHAT_PREFETCH_OFFSET, bubbleStatus, formatClock, formatDayLabel, formatTime, isSameDay, replySnippet } from '#shared/chat-core'
 import { searchMessages } from '#shared/search-core'
+import { EMPTY_GROUP_PRESENCE, createGroupPresence, groupPresenceLabel, type GroupPresence } from '#shared/group-presence-core'
 import { MAX_PINS } from '#shared/pin-core'
 
 const route = useRoute()
@@ -13,6 +14,12 @@ const id = String(route.params.id)
 const group = ref<GroupSummary | null>(null)
 const title = ref('Grup')
 const members = ref<GroupMember[]>([])
+/** Anggota yang kunci keamanannya berubah dari yang pertama kali dilihat (TOFU). */
+const changedKeys = ref<string[]>([])
+/** Anggota lain yang online / mengetik (channel conv:<id>); bisa dimatikan lewat NUXT_PUBLIC_REALTIME_PRESENCE=false. */
+const presenceState = ref<GroupPresence>(EMPTY_GROUP_PRESENCE)
+let presence: ReturnType<typeof createGroupPresence> | null = null
+let closed = false
 const requests = ref<Array<{ user_id: string; username: string; display_name: string }>>([])
 const snap = shallowRef<GroupChatSnapshot>({ lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, readSeq: 0 })
 const draft = ref('')
@@ -121,6 +128,7 @@ const loadInfo = async () => {
   title.value = (await groups.groupName(group.value)) ?? 'Grup (kunci tidak tersedia)'
   members.value = await groups.getMembers(id)
   await chat.setMembers(members.value)
+  changedKeys.value = await groups.changedMemberKeys(id).catch(() => [])
   requests.value = isAdmin.value ? await groups.listJoinRequests(id) : []
 }
 
@@ -161,20 +169,37 @@ const stopInbox = onInbox(async (event, payload) => {
     return
   }
   const stick = nearBottom()
+  if (event === 'message_new' && typeof payload.sender_id === 'string') presence?.clearTyping(payload.sender_id)
   await chat.onRealtime(event, payload)
   if (event === 'message_new' && stick) await scrollToBottom()
 })
 
+const startPresence = () => {
+  const myId = account.me?.id
+  if (!myId || !useRuntimeConfig().public.realtimePresence) return
+  ensureSupabase().then((client) => {
+    if (!closed) presence = createGroupPresence(client, id, myId, (state) => { presenceState.value = state })
+  }, () => undefined)
+}
+
 onMounted(() => {
   void load()
+  startPresence()
   document.addEventListener('visibilitychange', onVisible)
   window.addEventListener('online', resync)
+  syncOnline()
+  window.addEventListener('online', syncOnline)
+  window.addEventListener('offline', syncOnline)
 })
 onBeforeUnmount(() => {
+  closed = true
+  presence?.close()
   stopInbox()
   stopSnapshot()
   document.removeEventListener('visibilitychange', onVisible)
   window.removeEventListener('online', resync)
+  window.removeEventListener('online', syncOnline)
+  window.removeEventListener('offline', syncOnline)
 })
 
 // ---- kirim, balas, hapus ----
@@ -191,8 +216,24 @@ const send = async () => {
   await scrollToBottom()
 }
 
+const presenceLine = computed(() => groupPresenceLabel(presenceState.value, memberName))
+watch(draft, (text) => { if (text) presence?.notifyTyping() })
+
+const memberName = (userId: string) => {
+  const m = members.value.find((x) => x.user_id === userId)
+  return m ? m.display_name || `@${m.username}` : 'seorang anggota'
+}
+const trustKey = (userId: string) => run(async () => {
+  await groups.trustMemberKey(userId)
+  changedKeys.value = await groups.changedMemberKeys(id)
+  return { ok: true }
+}, 'Gagal mempercayai kunci', 'Kunci dipercayai')
+
 // ---- file ----
 const fileInput = ref<HTMLInputElement | null>(null)
+// dokumen butuh koneksi (unggah ke server); teks tetap bisa ditulis dan gagal dengan pesan yang jelas
+const online = ref(true)
+const syncOnline = () => { online.value = navigator.onLine }
 const downloads = ref<Record<string, { progress: string; fraction?: number }>>({})
 
 /** Dokumen dikirim satu per satu: enkripsi + unggah per potongan, lalu pesan berisi kunci file (terenkripsi grup). */
@@ -361,7 +402,7 @@ const report = async () => {
       <Avatar :name="title" :seed="id" :size="40" />
       <div class="who">
         <strong>{{ title }}</strong>
-        <p class="muted">{{ group ? `${group.member_count} anggota · terenkripsi end-to-end` : 'Memuat…' }}</p>
+        <p class="muted" :class="{ typing: presenceState.typingIds.length > 0 }">{{ presenceLine || (group ? `${group.member_count} anggota · terenkripsi end-to-end` : 'Memuat…') }}</p>
       </div>
       <button type="button" class="ghost icon" aria-label="Cari pesan" title="Cari pesan" :aria-expanded="searchOpen" @click="searchOpen ? closeSearch() : openSearch()">
         <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" /></svg>
@@ -476,6 +517,12 @@ const report = async () => {
       </div>
     </section>
 
+    <div v-if="changedKeys.length" class="panel warn" role="alert">
+      <div v-for="uid in changedKeys" :key="uid" class="row wrap">
+        <span class="grow">Kunci keamanan {{ memberName(uid) }} berubah. Pastikan lewat jalur lain sebelum mempercayainya.</span>
+        <button type="button" :disabled="busy" @click="trustKey(uid)">Percayai</button>
+      </div>
+    </div>
     <div ref="scroller" class="messages" @scroll.passive="onMessagesScroll">
       <p v-if="snap.loadingOlder" class="older muted">Memuat pesan lama…</p>
       <button v-else-if="snap.hasOlder" type="button" class="older" @click="loadOlder">Muat pesan lama</button>
@@ -538,7 +585,7 @@ const report = async () => {
     <form class="composer row" @submit.prevent="send">
       <label for="group-file-input" class="sr-only">Lampirkan file</label>
       <input id="group-file-input" ref="fileInput" type="file" multiple hidden @change="onFilesPicked">
-      <button type="button" class="attach" aria-label="Kirim dokumen" title="Kirim dokumen (maks 50 MB per file)" @click="fileInput?.click()">
+      <button type="button" class="attach" aria-label="Kirim dokumen" :title="online ? 'Kirim dokumen (maks 50 MB per file)' : 'Butuh koneksi untuk mengirim dokumen'" :disabled="!online" @click="fileInput?.click()">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9" /></svg>
       </button>
       <label for="group-message-draft" class="sr-only">Tulis pesan</label>
@@ -573,6 +620,7 @@ const report = async () => {
 .danger { color: var(--danger); }
 .members { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
 .member { display: grid; gap: 6px; }
+.typing { color: var(--accent); font-style: italic; }
 .attach { display: grid; place-items: center; flex: none; width: 40px; min-height: 40px; height: 40px; padding: 0; border-radius: 50%; border-color: transparent; background: transparent; color: var(--muted); }
 .attach:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
 .icon-report { background: none; border: 0; padding: 2px; color: var(--muted); cursor: pointer; line-height: 0; }

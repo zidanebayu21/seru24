@@ -115,11 +115,22 @@ export interface GroupKeyCache {
   set: (conversationId: string, keyEpoch: number, key: Uint8Array) => Promise<void>
 }
 
+/** Catatan kunci publik pertama yang dilihat per pengguna (TOFU); web: localStorage, mobile: secure storage. */
+export interface GroupTofuStore {
+  get: (key: string) => Promise<string | null>
+  set: (key: string, value: string) => Promise<void>
+}
+
 export interface GroupDeps {
   rpc: Rpc
   getKeyring: () => SecretKeyring | null
   getMe: () => Me | null
   keyCache?: GroupKeyCache
+  /**
+   * Trust on first use untuk kunci anggota, dengan catatan yang SAMA dengan chat 1-ke-1 (seru24:tofu:<saya>:<pengguna>).
+   * Tanpa ini pemeriksaan dilewati. OWASP ASVS V6.2.1 / V9.2 (kunci pihak lawan tidak boleh diganti diam-diam oleh server).
+   */
+  tofu?: GroupTofuStore
 }
 
 export interface InviteTicket {
@@ -173,6 +184,37 @@ export const createGroups = (deps: GroupDeps) => {
       ?? (await fetchPublicKeys(userId, true)).find((r) => r.key_version === version)
     if (!row) throw fail('Kunci publik tidak ditemukan')
     return fromBase64(row.public_key)
+  }
+
+  const KEY_CHANGED = 'Kunci keamanan seorang anggota berubah. Periksa di info grup, lalu percayai kuncinya.'
+  const tofuKey = (userId: string) => `seru24:tofu:${self().me.id}:${userId}`
+
+  /** true = cocok dengan catatan pertama; pengguna yang baru pertama kali dilihat dicatat dan dianggap cocok. */
+  const isKnownKey = async (userId: string, publicKey: string): Promise<boolean> => {
+    if (!deps.tofu) return true
+    const known = await deps.tofu.get(tofuKey(userId)).catch(() => null)
+    if (!known) {
+      await deps.tofu.set(tofuKey(userId), publicKey).catch(() => undefined)
+      return true
+    }
+    return known === publicKey
+  }
+
+  /** Anggota lain yang kunci publiknya berbeda dari yang pertama kali dilihat (user_id). */
+  const changedMemberKeys = async (conversationId: string): Promise<string[]> => {
+    const { me } = self()
+    const rows = await deps.rpc<MemberKeyRow[]>('seru24_get_group_member_keys', { p_conversation_id: conversationId })
+    const changed: string[] = []
+    for (const row of rows) {
+      if (row.user_id !== me.id && !(await isKnownKey(row.user_id, row.public_key))) changed.push(row.user_id)
+    }
+    return changed
+  }
+
+  /** Percayai kunci terbaru anggota ini (setelah diverifikasi lewat jalur lain). */
+  const trustMemberKey = async (userId: string): Promise<void> => {
+    const latest = latestKey(await fetchPublicKeys(userId, true))
+    if (latest) await deps.tofu?.set(tofuKey(userId), latest.public_key)
   }
 
   const wrapFor = (
@@ -400,6 +442,7 @@ export const createGroups = (deps: GroupDeps) => {
     const groupKey = await activeKey(group)
     const target = latestKey(await fetchPublicKeys(userId, true))
     if (!target) throw fail('Pengguna belum menyiapkan kunci enkripsi')
+    if (!(await isKnownKey(userId, target.public_key))) throw fail(KEY_CHANGED)
     const [envelope] = wrapFor(conversationId, group.key_epoch, groupKey, [
       { user_id: userId, key_version: target.key_version, public_key: target.public_key },
     ])
@@ -418,6 +461,8 @@ export const createGroups = (deps: GroupDeps) => {
   const buildRotation = async (conversationId: string, newEpoch: number, exclude?: string) => {
     const members = (await deps.rpc<MemberKeyRow[]>('seru24_get_group_member_keys', { p_conversation_id: conversationId }))
       .filter((m) => m.user_id !== exclude)
+    // kunci baru tidak boleh dibungkus untuk kunci anggota yang berubah diam-diam (mis. ditukar server)
+    for (const m of members) if (m.user_id !== self().me.id && !(await isKnownKey(m.user_id, m.public_key))) throw fail(KEY_CHANGED)
     const groupKey = generateGroupKey()
     const payload = {
       p_new_epoch: newEpoch,
@@ -530,6 +575,8 @@ export const createGroups = (deps: GroupDeps) => {
     listGroups,
     getMembers,
     lastPreview,
+    changedMemberKeys,
+    trustMemberKey,
     groupName,
     createGroup,
     encryptText,

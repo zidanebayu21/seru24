@@ -11,6 +11,7 @@ import { createE2ee } from '../../../web/shared/e2ee-core';
 import { createGroups, type GroupKeyCache } from '../../../web/shared/group-core';
 import { createInbox } from '../../../web/shared/inbox-core';
 import { createConversationPresence, type PeerPresence } from '../../../web/shared/presence-core';
+import { createGroupPresence, type GroupPresence } from '../../../web/shared/group-presence-core';
 import type { CallSignal } from '../../../web/shared/call-core';
 import { listConversationsArgs, type Conversation, type ListConversationsOptions } from '../../../web/shared/chat-core';
 import { API_BASE_URL, REALTIME_PRESENCE, SUPABASE_ANON_KEY, SUPABASE_URL } from '../env';
@@ -201,6 +202,7 @@ export const groups = createGroups({
   getKeyring: () => accountApi.getKeyring(),
   getMe: () => account.me,
   keyCache: groupKeyCache,
+  tofu: { get: readSecure, set: writeSecure }, // catatan yang sama dengan chat 1-ke-1
 });
 
 // ---- Status koneksi (offline = sesi belum bisa dipulihkan karena jaringan; data dari cache) ----
@@ -232,6 +234,10 @@ export const openConversationPresence = (
   REALTIME_PRESENCE && account.me?.id
     ? createConversationPresence(getSupabase(), conversationId, account.me.id, onChange, onCallSignal)
     : null;
+
+/** Status online & mengetik anggota grup; null bila dimatikan lewat REALTIME_PRESENCE=false. */
+export const openGroupPresence = (conversationId: string, onChange: (state: GroupPresence) => void) =>
+  REALTIME_PRESENCE && account.me?.id ? createGroupPresence(getSupabase(), conversationId, account.me.id, onChange) : null;
 
 export const listConversations = (options?: ListConversationsOptions) =>
   rpc<Conversation[]>('seru24_list_conversations', listConversationsArgs(options));

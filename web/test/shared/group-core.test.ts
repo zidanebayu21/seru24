@@ -3,7 +3,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js'
 import { generateKeyPair, toBase64 } from '../../shared/crypto'
 import { generateGroupKey, groupKeyCheck, wrapGroupKey } from '../../shared/group-crypto'
-import { createGroups, type GroupKeyCache, type GroupMessage } from '../../shared/group-core'
+import { createGroups, type GroupKeyCache, type GroupMessage, type GroupTofuStore } from '../../shared/group-core'
 import type { FileMessageBody } from '../../shared/file-core'
 
 // Server palsu di memori: meniru kontrak RPC seru24_*group* (envelope per anggota, epoch, penghapusan envelope).
@@ -37,7 +37,7 @@ const setup = () => {
     }
   }
 
-  const clientFor = (uid: User, keyCache?: GroupKeyCache) => {
+  const clientFor = (uid: User, keyCache?: GroupKeyCache, tofu?: GroupTofuStore) => {
     const rpc = vi.fn(async (fn: string, args: any = {}) => {
       db.calls.push({ fn, args })
       switch (fn) {
@@ -76,6 +76,13 @@ const setup = () => {
           db.keyChecks.set(db.epoch, args.p_key_check)
           storeEnvelopes(db.epoch, uid, args.p_envelopes)
           return { ok: true }
+        case 'seru24_rotate_group_key':
+          if (args.p_new_epoch !== db.epoch + 1) return { ok: false, code: 'epoch_conflict' }
+          db.epoch = args.p_new_epoch
+          db.keyChecks.set(db.epoch, args.p_key_check)
+          db.envelopes = db.envelopes.filter((e) => !args.p_envelopes.some((n: any) => n.member_id === e.member))
+          storeEnvelopes(db.epoch, uid, args.p_envelopes)
+          return { ok: true }
         case 'seru24_create_group_invite':
           return { ok: true, id: 'invite-1', expires_at: '2026-12-01T00:00:00Z' }
         default:
@@ -83,7 +90,7 @@ const setup = () => {
       }
     })
     const me = { id: uid, username: uid, display_name: uid, has_keys: true, key_version: 1 }
-    return createGroups({ rpc: rpc as any, getKeyring: () => ({ 1: pairs[uid].secretKey }), getMe: () => me, keyCache })
+    return createGroups({ rpc: rpc as any, getKeyring: () => ({ 1: pairs[uid].secretKey }), getMe: () => me, keyCache, tofu })
   }
   return { db, pairs, clientFor }
 }
@@ -134,6 +141,28 @@ describe('createGroups', () => {
     expect(await clientFor('bob').decryptText(message)).toBeNull()
     // kind ikut di AAD: pesan file yang diklaim sebagai teks (atau sebaliknya) tidak terbuka
     expect(await clientFor('bob').decryptFile({ ...message, kind: 'text' })).toBeNull()
+  })
+
+  it('TOFU: kunci anggota yang berubah ditandai, memblokir undang dan rotasi sampai dipercayai', async () => {
+    const { db, pairs, clientFor } = setup()
+    const notes = new Map<string, string>()
+    const tofu: GroupTofuStore = { get: async (k) => notes.get(k) ?? null, set: async (k, v) => void notes.set(k, v) }
+    const alice = clientFor('alice', undefined, tofu)
+    await alice.createGroup('Tim Seru', ['bob', 'carol'])
+
+    // pertama dilihat: dicatat (sama dengan catatan chat 1-ke-1), tidak ada yang berubah
+    expect(await alice.changedMemberKeys(db.conversationId)).toEqual([])
+    expect(notes.get('seru24:tofu:alice:bob')).toBe(toBase64(pairs.bob.publicKey))
+
+    // server (atau bob) mengganti kunci bob
+    pairs.bob = generateKeyPair()
+    expect(await alice.changedMemberKeys(db.conversationId)).toEqual(['bob'])
+    await expect(alice.rotateKey(db.conversationId)).rejects.toThrow(/Kunci keamanan/)
+    await expect(alice.removeMember(db.conversationId, 'carol')).rejects.toThrow(/Kunci keamanan/)
+
+    await alice.trustMemberKey('bob')
+    expect(await alice.changedMemberKeys(db.conversationId)).toEqual([])
+    expect((await alice.rotateKey(db.conversationId)).ok).toBe(true)
   })
 
   it('cache kunci: pesan yang sudah pernah dibuka tetap terbaca tanpa jaringan', async () => {
