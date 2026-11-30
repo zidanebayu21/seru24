@@ -32,7 +32,6 @@ const busy = ref(false)
 const panel = ref(false)
 const pinsOpen = ref(false)
 const newName = ref('')
-const addQuery = ref('')
 const inviteLink = ref('')
 const reportTarget = ref('')
 const reportReason = ref('')
@@ -411,16 +410,7 @@ const run = async (action: () => Promise<GroupResult>, fallback: string, done = 
   }
 }
 
-const addByUsername = async () => {
-  const username = addQuery.value.trim().toLowerCase().replace(/^@/, '')
-  if (!username) return
-  const [user] = await rpc<FoundUser[]>('seru24_search_user', { p_username: username }).catch(() => [] as FoundUser[])
-  if (!user) {
-    error.value = 'Pengguna tidak ditemukan'
-    return
-  }
-  if (await run(() => groups.addMember(id, user.id), 'Gagal menambah anggota', 'Anggota ditambahkan')) addQuery.value = ''
-}
+const addUser = (user: FoundUser) => run(() => groups.addMember(id, user.id), 'Gagal menambah anggota', 'Anggota ditambahkan')
 
 const makeInvite = async () => {
   const res = await groups.createInvite(id, { expiresInSeconds: 86400, maxUses: 20 })
@@ -548,11 +538,14 @@ const report = async () => {
       </ul>
 
       <template v-if="isAdmin">
-        <form class="row" @submit.prevent="addByUsername">
-          <label for="add-member-input" class="sr-only">Tambah anggota</label>
-          <input id="add-member-input" v-model="addQuery" placeholder="Tambah lewat username" maxlength="31" autocomplete="off">
-          <button type="submit" :disabled="busy">Tambah</button>
-        </form>
+        <UserSuggest
+          input-id="add-member-input"
+          placeholder="Tambah anggota: ketik username atau nama"
+          action-label="Tambah"
+          :exclude="members.map((m) => m.user_id)"
+          :busy="busy"
+          @pick="addUser"
+        />
         <form class="row" @submit.prevent="rename">
           <label for="rename-input" class="sr-only">Nama baru</label>
           <input id="rename-input" v-model="newName" placeholder="Ganti nama grup" maxlength="100" autocomplete="off">

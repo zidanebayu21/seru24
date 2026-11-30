@@ -1415,8 +1415,16 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
 .back:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
 .ghost { min-height: 34px; padding: 5px 12px; border-color: transparent; background: transparent; color: var(--muted); font-size: 13px; }
 .ghost:hover:not(:disabled), .ghost[aria-expanded="true"] { background: color-mix(in srgb, var(--text) 7%, transparent); border-color: transparent; }
-.who { flex: 1; min-width: 0; }
+.who { flex: 1; min-width: 0; display: grid; }
 .who p { margin: 0; }
+.who strong, .who p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* layar sempit: nama dan keterangan diberi ruang (tidak pecah per kata); kualitas suara dan "Keamanan" turun ke baris kedua */
+@media (max-width: 560px) {
+  .bar { flex-wrap: wrap; row-gap: 6px; }
+  .who { flex: 1 1 8rem; }
+  .callq { order: 9; margin-left: auto; }
+  .bar > .ghost:not(.icon) { order: 10; }
+}
 .search { display: grid; gap: 8px; }
 .search .row { gap: 8px; }
 .ghost.icon { display: grid; place-items: center; width: 36px; padding: 0; }

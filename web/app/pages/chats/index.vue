@@ -1,8 +1,5 @@
 <script setup lang="ts">
 const conversations = ref<Conversation[]>([])
-const query = ref('')
-const found = ref<FoundUser | null>(null)
-const searched = ref(false)
 const error = ref('')
 const busy = ref(false)
 const hasMore = ref(false)
@@ -87,24 +84,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('online', reloadOnReturn)
 })
 
-const search = async () => {
-  error.value = ''
-  found.value = null
-  searched.value = false
-  const username = query.value.trim().toLowerCase().replace(/^@/, '')
-  if (!username) return
-  busy.value = true
-  try {
-    const rows = await rpc<FoundUser[]>('seru24_search_user', { p_username: username })
-    found.value = rows[0] ?? null
-    searched.value = true
-  } catch {
-    error.value = 'Pencarian gagal'
-  } finally {
-    busy.value = false
-  }
-}
-
 const startChat = async (user: FoundUser) => {
   busy.value = true
   try {
@@ -132,19 +111,7 @@ onMounted(reloadAll)
       <AccountMenu />
     </header>
 
-    <form class="row search" @submit.prevent="search">
-      <label for="search-username-input" class="sr-only">Cari username</label>
-      <input id="search-username-input" v-model="query" placeholder="Cari username persis, mis. zidane_21" maxlength="31" autocomplete="off">
-      <button class="primary" type="submit" :disabled="busy">Cari</button>
-    </form>
-    <div v-if="found" class="found row">
-      <div>
-        <strong>{{ found.display_name || `@${found.username}` }}</strong>
-        <p class="muted">@{{ found.username }}</p>
-      </div>
-      <button class="primary" type="button" :disabled="busy" @click="startChat(found)">Chat</button>
-    </div>
-    <p v-else-if="searched" class="muted">Pengguna tidak ditemukan.</p>
+    <UserSuggest input-id="search-username-input" placeholder="Cari username atau nama" action-label="Chat" :busy="busy" @pick="startChat" />
     <p v-if="error" class="error" role="alert">{{ error }}</p>
 
     <ul v-if="groupItems.length" class="list">
@@ -199,16 +166,6 @@ onMounted(reloadAll)
 .title { margin: 0; font-size: 28px; line-height: 1.1; letter-spacing: -.03em; flex: 1; }
 .new-group { font-size: 14px; font-weight: 600; color: var(--accent); text-decoration: none; }
 .more { justify-self: center; }
-.search input { flex: 1; border-radius: 999px; padding-left: 18px; }
-.search button { border-radius: 999px; }
-.found {
-  justify-content: space-between;
-  padding: 12px 14px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-}
-.found p { margin: 0; }
 .list {
   margin: 0;
   padding: 0;

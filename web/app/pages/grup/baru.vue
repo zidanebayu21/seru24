@@ -1,7 +1,6 @@
 <script setup lang="ts">
-// Buat grup: pilih anggota lewat username persis (sama seperti chat 1-ke-1), group key dibuat di perangkat ini.
+// Buat grup: pilih anggota dari saran pencarian (username atau nama), group key dibuat di perangkat ini.
 const name = ref('')
-const query = ref('')
 const members = ref<FoundUser[]>([])
 const error = ref('')
 const busy = ref(false)
@@ -12,21 +11,9 @@ const GROUP_ERRORS: Record<string, string> = {
   stale_key: 'Kunci salah satu anggota berubah, coba lagi',
 }
 
-const addMember = async () => {
+const addMember = (user: FoundUser) => {
   error.value = ''
-  const username = query.value.trim().toLowerCase().replace(/^@/, '')
-  if (!username) return
-  busy.value = true
-  try {
-    const [user] = await rpc<FoundUser[]>('seru24_search_user', { p_username: username })
-    if (!user) error.value = 'Pengguna tidak ditemukan'
-    else if (!members.value.some((m) => m.id === user.id)) members.value.push(user)
-    query.value = ''
-  } catch {
-    error.value = 'Pencarian gagal'
-  } finally {
-    busy.value = false
-  }
+  if (!members.value.some((m) => m.id === user.id)) members.value.push(user)
 }
 
 const create = async () => {
@@ -54,11 +41,14 @@ const create = async () => {
     <label for="group-name-input" class="sr-only">Nama grup</label>
     <input id="group-name-input" v-model="name" placeholder="Nama grup" maxlength="100" autocomplete="off">
 
-    <form class="row" @submit.prevent="addMember">
-      <label for="group-member-input" class="sr-only">Tambah anggota</label>
-      <input id="group-member-input" v-model="query" placeholder="Tambah anggota lewat username persis" maxlength="31" autocomplete="off">
-      <button type="submit" :disabled="busy">Tambah</button>
-    </form>
+    <UserSuggest
+      input-id="group-member-input"
+      placeholder="Tambah anggota: ketik username atau nama"
+      action-label="Tambah"
+      :exclude="members.map((m) => m.id)"
+      :busy="busy"
+      @pick="addMember"
+    />
 
     <ul v-if="members.length" class="members">
       <li v-for="m in members" :key="m.id" class="row">

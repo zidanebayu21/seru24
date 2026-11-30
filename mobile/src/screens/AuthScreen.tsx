@@ -86,7 +86,7 @@ export const AuthScreen = ({ onSignedIn }: Props) => {
           </View>
           <View style={{ gap: 4 }}>
             <Text style={ui.title}>{isLogin ? 'Masuk' : 'Daftar'}</Text>
-            <Text style={ui.muted}>Obrolan terenkripsi end-to-end yang hanya bisa dibaca kalian berdua.</Text>
+            <Text style={ui.muted}>Obrolan terenkripsi end-to-end, berdua atau satu grup: hanya anggotanya yang bisa membacanya.</Text>
           </View>
           {notice ? <Text style={ui.notice}>{notice}</Text> : null}
 

@@ -10,11 +10,11 @@ defineProps<{ title: string; subtitle?: string }>()
         <span class="wordmark">seru24</span>
       </div>
       <div class="panel-body">
-        <p class="headline">Obrolan yang hanya bisa dibaca kalian berdua.</p>
+        <p class="headline">Obrolan berdua atau satu grup, hanya bisa dibaca anggotanya.</p>
         <ul>
-          <li>Pesan dienkripsi di perangkatmu sebelum dikirim.</li>
-          <li>Server hanya menyimpan pesan yang sudah terenkripsi.</li>
-          <li>Kode keamanan memastikan lawan bicaramu benar-benar dia.</li>
+          <li>Pesan, file, dan pesan suara dienkripsi di perangkatmu sebelum dikirim.</li>
+          <li>Server hanya menyimpan data yang sudah terenkripsi. Kunci grup dibagikan per anggota dan diganti saat anggota dikeluarkan.</li>
+          <li>Kode keamanan memastikan lawan bicaramu benar-benar dia, dan kamu diberi tahu bila kunci anggota grup berubah.</li>
         </ul>
       </div>
     </aside>
