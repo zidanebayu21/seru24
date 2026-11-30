@@ -42,10 +42,13 @@ interface Props {
   onSignedOut: () => void;
 }
 
+const NAME_UNAVAILABLE = 'Grup (kunci tidak tersedia)';
 const groupListKey = () => `groups.list.${account.me?.id ?? ''}`;
 
 export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, onSignedOut }: Props) => {
   const [groupItems, setGroupItems] = useState<Array<{ group: GroupSummary; name: string; preview: string }>>([]);
+  const groupItemsRef = useRef(groupItems);
+  groupItemsRef.current = groupItems;
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [query, setQuery] = useState('');
   const [found, setFound] = useState<FoundUser | null>(null);
@@ -167,11 +170,18 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, 
   const loadGroups = useCallback(async () => {
     try {
       const rows = await groups.listGroups();
-      const items = await Promise.all(rows.map(async group => ({
-        group,
-        name: (await groups.groupName(group)) ?? 'Grup (kunci tidak tersedia)',
-        preview: await groups.lastPreview(group),
-      })));
+      // nama dan pratinjau hanya diambil ulang bila berubah (nama terenkripsi atau waktu pesan terakhir)
+      const known = new Map(groupItemsRef.current.map(item => [item.group.id, item]));
+      const items = await Promise.all(rows.map(async group => {
+        const old = known.get(group.id);
+        const sameName = old && old.name !== NAME_UNAVAILABLE && old.group.name_ciphertext === group.name_ciphertext;
+        const samePreview = old && old.group.last_message_at === group.last_message_at;
+        return {
+          group,
+          name: sameName ? old.name : ((await groups.groupName(group)) ?? NAME_UNAVAILABLE),
+          preview: samePreview ? old.preview : await groups.lastPreview(group),
+        };
+      }));
       setGroupItems(items);
       // disimpan di secure storage supaya daftar grup tampil seketika dan tetap ada tanpa jaringan
       void writeSetting(groupListKey(), JSON.stringify(items));

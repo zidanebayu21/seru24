@@ -44,20 +44,43 @@ const loadMore = async () => {
   }
 }
 
-const groupItems = ref<Array<{ group: GroupSummary; name: string; preview: string }>>([])
+interface GroupListItem {
+  group: GroupSummary
+  name: string
+  preview: string
+}
+const groupItems = ref<GroupListItem[]>([])
+const NAME_UNAVAILABLE = 'Grup (kunci tidak tersedia)'
 
+/**
+ * Daftar grup dari penyimpanan perangkat tampil dulu (seketika dan tetap ada saat offline); jaringan menyusul.
+ * Nama dan pratinjau hanya diambil ulang bila berubah (nama terenkripsi atau waktu pesan terakhir), bukan tiap muat.
+ */
 const loadGroups = async () => {
+  const myId = account.me?.id
+  if (myId && groupItems.value.length === 0) {
+    const cached = await loadLocalGroupList<GroupListItem>(myId).catch(() => [])
+    if (cached.length > 0) groupItems.value = cached
+  }
   try {
     const rows = await groups.listGroups()
-    groupItems.value = await Promise.all(
-      rows.map(async (group) => ({
-        group,
-        name: (await groups.groupName(group)) ?? 'Grup (kunci tidak tersedia)',
-        preview: await groups.lastPreview(group),
-      })),
+    const known = new Map(groupItems.value.map((item) => [item.group.id, item]))
+    const items = await Promise.all(
+      rows.map(async (group): Promise<GroupListItem> => {
+        const old = known.get(group.id)
+        const sameName = old && old.name !== NAME_UNAVAILABLE && old.group.name_ciphertext === group.name_ciphertext
+        const samePreview = old && old.group.last_message_at === group.last_message_at
+        return {
+          group,
+          name: sameName ? old.name : ((await groups.groupName(group)) ?? NAME_UNAVAILABLE),
+          preview: samePreview ? old.preview : await groups.lastPreview(group),
+        }
+      }),
     )
+    groupItems.value = items
+    if (myId) saveLocalGroupList(myId, items).catch(() => undefined)
   } catch {
-    // grup bersifat tambahan: daftar chat 1-ke-1 tetap tampil bila grup gagal dimuat
+    // grup bersifat tambahan: daftar chat 1-ke-1 tetap tampil bila grup gagal dimuat (atau offline: dari penyimpanan perangkat)
   }
 }
 

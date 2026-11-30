@@ -9,7 +9,7 @@ interface CachedRow {
 }
 
 const CHAT_DB_NAME = 'seru24_chat_cache'
-const CHAT_DB_VERSION = 2
+const CHAT_DB_VERSION = 3
 const KEYRING_DB_NAME = 'seru24'
 const KEYRING_STORE = 'keyring'
 const VISITOR_KEY_STORAGE = 'seru24:visitor-key'
@@ -21,6 +21,7 @@ const STORES = {
   deletedMsgs: 'deleted_msgs',
   clearedConv: 'cleared_conv',
   groupKeys: 'group_keys',
+  groupList: 'group_list',
 } as const
 
 interface EncryptedRecord {
@@ -98,6 +99,10 @@ const openChatDb = (): Promise<IDBDatabase> =>
       if (!db.objectStoreNames.contains(STORES.groupKeys)) {
         const keyStore = db.createObjectStore(STORES.groupKeys, { keyPath: 'cacheKey' })
         keyStore.createIndex('by_user', 'userId', { unique: false })
+      }
+      if (!db.objectStoreNames.contains(STORES.groupList)) {
+        const listStore = db.createObjectStore(STORES.groupList, { keyPath: 'cacheKey' })
+        listStore.createIndex('by_user', 'userId', { unique: false })
       }
     }
     request.onsuccess = () => {
@@ -313,6 +318,36 @@ export const loadLocalGroupKey = async (userId: string, conversationId: string, 
   })
 }
 
+/**
+ * Daftar grup di layar depan (nama, ringkasan, pratinjau pesan terakhir) disimpan terenkripsi di perangkat ini, supaya
+ * tampil seketika dan tetap ada saat offline. Satu catatan per akun, dibungkus wrap key yang sama dengan cache pesan.
+ */
+export const saveLocalGroupList = async (userId: string, items: unknown[]): Promise<void> => {
+  if (!isSupported() || !userId) return
+  await withDb(async (db) => {
+    const wrapKey = await getOrCreateWrapKey(db, userId)
+    const sealed = await sealJson(wrapKey, items)
+    const tx = db.transaction(STORES.groupList, 'readwrite')
+    tx.objectStore(STORES.groupList).put({ cacheKey: `${userId}:list`, userId, iv: sealed.iv, data: sealed.data, updatedAt: Date.now() })
+    await idbTxDone(tx)
+  })
+}
+
+export const loadLocalGroupList = async <T>(userId: string): Promise<T[]> => {
+  if (!isSupported() || !userId) return []
+  return withDb(async (db) => {
+    const wrapKey = await idbReq<CryptoKey | undefined>(
+      db.transaction(STORES.wrapKeys, 'readonly').objectStore(STORES.wrapKeys).get(userId),
+    )
+    if (!wrapKey) return []
+    const record = await idbReq<EncryptedRecord | undefined>(
+      db.transaction(STORES.groupList, 'readonly').objectStore(STORES.groupList).get(`${userId}:list`),
+    )
+    const items = record ? await openJson<T[]>(wrapKey, record.iv, record.data) : null
+    return Array.isArray(items) ? items : []
+  })
+}
+
 /** Muat pesan lokal dan daftar penanda pesan yang pernah dihapus lokal untuk satu percakapan. */
 export const loadLocalConversationState = async <T extends CachedRow = ChatMessage>(
   userId: string,
@@ -405,7 +440,7 @@ export const clearLocalConversation = async (
 export const clearAllLocalChats = async (userId?: string): Promise<void> => {
   if (!isSupported()) return
   await withDb(async (db) => {
-    const storeNames = [STORES.conversations, STORES.messages, STORES.deletedMsgs, STORES.clearedConv, STORES.groupKeys]
+    const storeNames = [STORES.conversations, STORES.messages, STORES.deletedMsgs, STORES.clearedConv, STORES.groupKeys, STORES.groupList]
     const tx = db.transaction(storeNames, 'readwrite')
     if (userId) {
       await Promise.all(storeNames.map((name) => deleteByUserIndex(tx.objectStore(name), userId)))
@@ -496,6 +531,7 @@ export const resetFullLocalStorage = async (options?: { includeKeyring?: boolean
     STORES.deletedMsgs,
     STORES.clearedConv,
     STORES.groupKeys,
+    STORES.groupList,
   ])
 
   if (includeKeyring) {
