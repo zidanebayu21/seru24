@@ -14,6 +14,7 @@ import { openGroupChat, type GroupChatSnapshot, type GroupLine } from '../lib/gr
 import { useDraft } from '../lib/draft';
 import { Button } from '../components/Button';
 import { FileCard } from '../components/FileCard';
+import { UserSuggest } from '../components/UserSuggest';
 import { ImagePreview, releaseImagePreviews } from '../components/ImagePreview';
 import { ScheduleSheet } from '../components/ScheduleSheet';
 import { VoiceBubble } from '../components/VoiceBubble';
@@ -83,7 +84,6 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   const [panel, setPanel] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
   const [newName, setNewName] = useState('');
-  const [addQuery, setAddQuery] = useState('');
   const [reportTarget, setReportTarget] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -398,16 +398,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     }
   };
 
-  const addByUsername = async () => {
-    const username = addQuery.trim().toLowerCase().replace(/^@/, '');
-    if (!username) return;
-    const [user] = await rpc<FoundUser[]>('seru24_search_user', { p_username: username }).catch(() => [] as FoundUser[]);
-    if (!user) {
-      setError('Pengguna tidak ditemukan');
-      return;
-    }
-    if (await run(() => groups.addMember(groupId, user.id), 'Gagal menambah anggota', 'Anggota ditambahkan')) setAddQuery('');
-  };
+  const addUser = (user: FoundUser) => void run(() => groups.addMember(groupId, user.id), 'Gagal menambah anggota', 'Anggota ditambahkan');
 
   const shareInvite = async () => {
     const res = await groups.createInvite(groupId, { expiresInSeconds: 86400, maxUses: 20 });
@@ -580,10 +571,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
               <View style={styles.gap}>
                 {isAdmin ? (
                   <>
-                    <View style={ui.row}>
-                      <TextInput style={[ui.input, styles.grow]} value={addQuery} onChangeText={setAddQuery} placeholder="Tambah lewat username" placeholderTextColor={colors.muted} autoCapitalize="none" autoCorrect={false} maxLength={31} />
-                      <Button label="Tambah" variant="plain" busy={busy} onPress={addByUsername} />
-                    </View>
+                    <UserSuggest placeholder="Tambah anggota: ketik username atau nama" actionLabel="Tambah" exclude={members.map(m => m.user_id)} busy={busy} onPick={addUser} />
                     <View style={ui.row}>
                       <TextInput style={[ui.input, styles.grow]} value={newName} onChangeText={setNewName} placeholder="Ganti nama grup" placeholderTextColor={colors.muted} maxLength={100} />
                       <Button label="Ganti" variant="plain" busy={busy} disabled={!newName.trim()} onPress={rename} />

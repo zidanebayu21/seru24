@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, FlatList, Pressable, RefreshControl, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, AppState, FlatList, Pressable, RefreshControl, StyleSheet, Switch, Text, View } from 'react-native';
 import {
   CONVERSATION_PAGE_SIZE,
   appendConversations,
@@ -30,8 +30,8 @@ import {
 import { isStandby, loadStandby, setStandby } from '../lib/standby';
 import { AccountMenu } from '../components/AccountMenu';
 import { Avatar } from '../components/Avatar';
-import { Button } from '../components/Button';
 import { UpdateBanner } from '../components/UpdateBanner';
+import { UserSuggest } from '../components/UserSuggest';
 import { colors, themed, ui } from '../theme';
 
 interface Props {
@@ -50,9 +50,6 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, 
   const groupItemsRef = useRef(groupItems);
   groupItemsRef.current = groupItems;
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [query, setQuery] = useState('');
-  const [found, setFound] = useState<FoundUser | null>(null);
-  const [searched, setSearched] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -262,24 +259,6 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, 
     }
   };
 
-  const search = async () => {
-    setError('');
-    setFound(null);
-    setSearched(false);
-    const username = query.trim().toLowerCase().replace(/^@/, '');
-    if (!username) return;
-    setBusy(true);
-    try {
-      const rows = await rpc<FoundUser[]>('seru24_search_user', { p_username: username });
-      setFound(rows[0] ?? null);
-      setSearched(true);
-    } catch {
-      setError('Pencarian gagal');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const startChat = async (user: FoundUser) => {
     setBusy(true);
     try {
@@ -347,32 +326,7 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, 
         </Pressable>
       ) : null}
 
-      <View style={ui.row}>
-        <TextInput
-          style={[ui.input, { flex: 1, borderRadius: 24, paddingHorizontal: 18 }]}
-          value={query}
-          onChangeText={setQuery}
-          placeholder="Cari username persis, mis. zidane_21"
-          placeholderTextColor={colors.muted}
-          autoCapitalize="none"
-          autoCorrect={false}
-          returnKeyType="search"
-          onSubmitEditing={search}
-          maxLength={31}
-        />
-        <Button label="Cari" onPress={search} busy={busy} />
-      </View>
-      {found ? (
-        <View style={[ui.card, ui.row, { justifyContent: 'space-between', padding: 12 }]}>
-          <View>
-            <Text style={{ fontWeight: '700', color: colors.text }}>{found.display_name || `@${found.username}`}</Text>
-            <Text style={ui.muted}>@{found.username}</Text>
-          </View>
-          <Button label="Chat" onPress={() => startChat(found)} busy={busy} />
-        </View>
-      ) : searched ? (
-        <Text style={ui.muted}>Pengguna tidak ditemukan.</Text>
-      ) : null}
+      <UserSuggest placeholder="Cari username atau nama" actionLabel="Chat" busy={busy} onPick={user => void startChat(user)} />
       {error ? <Text style={ui.error}>{error}</Text> : null}
 
       <FlatList

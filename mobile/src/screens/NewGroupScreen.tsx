@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
 import type { FoundUser } from '../../../web/shared/chat-core';
-import { groups, rpc } from '../lib/core';
+import { groups } from '../lib/core';
 import { Button } from '../components/Button';
+import { UserSuggest } from '../components/UserSuggest';
 import { colors, ui } from '../theme';
 
 interface Props {
@@ -34,28 +35,15 @@ const tokenFrom = (input: string) => {
 
 export const NewGroupScreen = ({ onBack, onOpenGroup, initialInvite }: Props) => {
   const [name, setName] = useState('');
-  const [query, setQuery] = useState('');
   const [members, setMembers] = useState<FoundUser[]>([]);
   const [link, setLink] = useState(initialInvite ?? '');
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const addMember = async () => {
+  const addMember = (user: FoundUser) => {
     setError('');
-    const username = query.trim().toLowerCase().replace(/^@/, '');
-    if (!username) return;
-    setBusy(true);
-    try {
-      const [user] = await rpc<FoundUser[]>('seru24_search_user', { p_username: username });
-      if (!user) setError('Pengguna tidak ditemukan');
-      else setMembers(prev => (prev.some(m => m.id === user.id) ? prev : [...prev, user]));
-      setQuery('');
-    } catch {
-      setError('Pencarian gagal');
-    } finally {
-      setBusy(false);
-    }
+    setMembers(prev => (prev.some(m => m.id === user.id) ? prev : [...prev, user]));
   };
 
   const create = async () => {
@@ -108,21 +96,7 @@ export const NewGroupScreen = ({ onBack, onOpenGroup, initialInvite }: Props) =>
         maxLength={100}
         accessibilityLabel="Nama grup"
       />
-      <View style={ui.row}>
-        <TextInput
-          style={[ui.input, { flex: 1 }]}
-          value={query}
-          onChangeText={setQuery}
-          placeholder="Tambah anggota lewat username persis"
-          placeholderTextColor={colors.muted}
-          autoCapitalize="none"
-          autoCorrect={false}
-          maxLength={31}
-          onSubmitEditing={addMember}
-          accessibilityLabel="Username anggota"
-        />
-        <Button label="Tambah" onPress={addMember} variant="plain" busy={busy} />
-      </View>
+      <UserSuggest placeholder="Tambah anggota: ketik username atau nama" actionLabel="Tambah" exclude={members.map(m => m.id)} busy={busy} onPick={addMember} />
 
       {members.map(m => (
         <View key={m.id} style={[ui.card, ui.row, { justifyContent: 'space-between', padding: 10 }]}>
