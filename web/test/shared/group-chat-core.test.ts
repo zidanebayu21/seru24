@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createGroupChat, type GroupChatDeps } from '../../shared/group-chat-core'
 import type { GroupMessage } from '../../shared/group-core'
+import type { FileMessageBody } from '../../shared/file-core'
 
 const CONV = 'c0000000-0000-4000-8000-000000000001'
 const ME = 'aaaaaaaa-0000-4000-8000-000000000001'
@@ -24,6 +25,15 @@ const msg = (seq: number, over: Partial<GroupMessage> = {}): GroupMessage => ({
   expires_at: null,
   ...over,
 })
+
+const FILE: FileMessageBody = {
+  id: 'f0000000-0000-4000-8000-000000000009',
+  name: 'laporan.pdf',
+  mime: 'application/pdf',
+  size: 1234,
+  key: 'A'.repeat(43) + '=',
+  iv: 'B'.repeat(16),
+}
 
 // "dekripsi" palsu: ciphertext ct-N -> teks "pesan N"; yang kosong/dihapus -> null
 const fakeDecrypt = async (m: GroupMessage) => (m.deleted_at || !m.ciphertext ? null : `pesan ${m.ciphertext.slice(3)}`)
@@ -49,7 +59,19 @@ const setup = (server: GroupMessage[], over: Partial<GroupChatDeps> = {}) => {
         p_sender_key_version: 1,
         p_key_epoch: keyEpoch,
       })),
+      encryptFile: vi.fn(async (conversationId: string, keyEpoch: number, file: FileMessageBody) => ({
+        p_conversation_id: conversationId,
+        p_client_msg_id: `cm-file-${file.name}`,
+        p_ciphertext: `ctf-${file.name}`,
+        p_nonce: 'n',
+        p_sender_key_version: 1,
+        p_key_epoch: keyEpoch,
+        p_kind: 'file',
+        p_attachment_id: file.id,
+      })),
       decryptText: fakeDecrypt,
+      // pesan kind 'file' memakai ciphertext "ctf-<nama>" -> file uji
+      decryptFile: async (m: GroupMessage) => (m.kind === 'file' && !m.deleted_at ? { ...FILE, name: m.ciphertext?.slice(4) ?? FILE.name } : null),
       fetchMessages: vi.fn(async (_id: string, opts: { beforeSeq?: number; limit?: number } = {}) => {
         const pool = rows.filter((m) => opts.beforeSeq == null || m.seq < opts.beforeSeq).sort((a, b) => a.seq - b.seq)
         return pool.slice(-(opts.limit ?? 50))
@@ -115,6 +137,54 @@ describe('createGroupChat', () => {
     expect(store.saved.at(-1)).toMatchObject({ client_msg_id: 'cm-new-halo', key_epoch: 1, reply_to: 'id-1' })
     expect(notifySent).toHaveBeenCalledWith(CONV, 'srv-1')
     expect((deps.groups.encryptText as any).mock.calls[0][2]).toBe('halo')
+  })
+
+  it('kirim file: progres tampil, pesan kind file dengan lampiran terkirim, label dipakai balasan dan pencarian', async () => {
+    const { chat, store, rpc } = setup([msg(1)])
+    await chat.init()
+    const statuses: string[] = []
+    chat.subscribe((snap) => statuses.push(snap.lines.at(-1)?.progress ?? ''))
+    await chat.sendFile('laporan.pdf', async (onProgress) => {
+      onProgress('Mengunggah 50%')
+      return FILE
+    })
+
+    const sent = chat.snapshot().lines.at(-1)!
+    expect(statuses).toContain('Mengunggah 50%')
+    expect(sent).toMatchObject({ pending: false, failed: '', progress: '', text: '📎 laporan.pdf', file: FILE, id: 'srv-1' })
+    const call = rpc.mock.calls.find(([fn]) => fn === 'seru24_send_group_message')![1]
+    expect(call).toMatchObject({ p_kind: 'file', p_attachment_id: FILE.id })
+    expect(store.saved.at(-1)).toMatchObject({ kind: 'file', client_msg_id: 'cm-file-laporan.pdf' })
+  })
+
+  it('kirim file gagal: ditandai gagal dan file yang sudah terunggah dihapus dari server', async () => {
+    const deleteRemoteFile = vi.fn(async () => undefined)
+    const { chat, rpc } = setup([], { deleteRemoteFile })
+    rpc.mockImplementation(async (fn: string) => (fn === 'seru24_send_group_message' ? { ok: false, code: 'rate_limited' } : null))
+    await chat.init()
+    await chat.sendFile('laporan.pdf', async () => FILE)
+    expect(chat.snapshot().lines.at(-1)).toMatchObject({ pending: false, progress: '' })
+    expect(chat.snapshot().lines.at(-1)!.failed).not.toBe('')
+    expect(deleteRemoteFile).toHaveBeenCalledWith(FILE.id)
+  })
+
+  it('upload gagal: pesan ditandai gagal tanpa menghapus apa pun di server', async () => {
+    const deleteRemoteFile = vi.fn(async () => undefined)
+    const { chat, rpc } = setup([], { deleteRemoteFile })
+    await chat.init()
+    await chat.sendFile('laporan.pdf', async () => { throw new Error('Upload gagal (500)') })
+    expect(chat.snapshot().lines.at(-1)).toMatchObject({ pending: false, failed: 'Upload gagal (500)', file: null })
+    expect(deleteRemoteFile).not.toHaveBeenCalled()
+    expect(rpc.mock.calls.some(([fn]) => fn === 'seru24_send_group_message')).toBe(false)
+  })
+
+  it('hapus pesan file sendiri: file di server ikut dihapus', async () => {
+    const deleteRemoteFile = vi.fn(async () => undefined)
+    const { chat, rows } = setup([msg(2, { kind: 'file', ciphertext: 'ctf-laporan.pdf' })], { deleteRemoteFile })
+    await chat.init()
+    expect(chat.snapshot().lines[0]).toMatchObject({ text: '📎 laporan.pdf', file: expect.objectContaining({ id: FILE.id }) })
+    expect(await chat.remove(rows[0]!.client_msg_id)).toBe(true)
+    expect(deleteRemoteFile).toHaveBeenCalledWith(FILE.id)
   })
 
   it('kirim: stale_epoch memperbarui epoch lalu mencoba sekali lagi', async () => {

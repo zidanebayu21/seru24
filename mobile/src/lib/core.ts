@@ -8,7 +8,7 @@ import { SecureFetchError, createSecureFetch } from '../../../web/shared/secure-
 import { createSessionCore, isNetworkError } from '../../../web/shared/session-core';
 import { createAccountCore, type AccountState, type AccountStatus, type Me } from '../../../web/shared/account-core';
 import { createE2ee } from '../../../web/shared/e2ee-core';
-import { createGroups } from '../../../web/shared/group-core';
+import { createGroups, type GroupKeyCache } from '../../../web/shared/group-core';
 import { createInbox } from '../../../web/shared/inbox-core';
 import { createConversationPresence, type PeerPresence } from '../../../web/shared/presence-core';
 import type { CallSignal } from '../../../web/shared/call-core';
@@ -162,11 +162,45 @@ export const e2ee = createE2ee({
   },
 });
 
-// Grup chat E2EE (shared/group-core.ts); group key hanya di memori aplikasi.
+// Group key terverifikasi disimpan di Keychain/Keystore perangkat ini (satu entri per akun), sama seperti keyring:
+// pesan grup yang sudah pernah dimuat tetap bisa dibaca tanpa jaringan. Dihapus saat keluar akun.
+const groupKeysService = (userId: string) => `seru24.groupkeys.${userId}`;
+const readGroupKeys = async (userId: string): Promise<Record<string, string>> => {
+  try {
+    return JSON.parse((await readSecure(groupKeysService(userId))) ?? '{}') as Record<string, string>;
+  } catch {
+    return {};
+  }
+};
+let groupKeyWrites: Promise<void> = Promise.resolve();
+const groupKeyCache: GroupKeyCache = {
+  get: async (conversationId, keyEpoch) => {
+    const userId = account.me?.id;
+    const stored = userId ? (await readGroupKeys(userId))[`${conversationId}:${keyEpoch}`] : undefined;
+    return stored ? fromBase64(stored) : null;
+  },
+  set: (conversationId, keyEpoch, key) => {
+    const userId = account.me?.id;
+    if (!userId) return Promise.resolve();
+    const encoded = toBase64(key); // disalin sekarang: memori kunci bisa dinolkan sebelum giliran tulis
+    const name = `${conversationId}:${keyEpoch}`;
+    // penulisan diurutkan supaya dua kunci yang disimpan bersamaan tidak saling menimpa
+    groupKeyWrites = groupKeyWrites.then(async () => {
+      const all = await readGroupKeys(userId);
+      if (all[name] === encoded) return;
+      all[name] = encoded;
+      await writeSecure(groupKeysService(userId), JSON.stringify(all));
+    }).catch(() => undefined);
+    return groupKeyWrites;
+  },
+};
+
+// Grup chat E2EE (shared/group-core.ts).
 export const groups = createGroups({
   rpc,
   getKeyring: () => accountApi.getKeyring(),
   getMe: () => account.me,
+  keyCache: groupKeyCache,
 });
 
 // ---- Status koneksi (offline = sesi belum bisa dipulihkan karena jaringan; data dari cache) ----
@@ -304,6 +338,9 @@ export const signOut = async () => {
   }
   inbox.closeInbox();
   accountReady = null;
+  const leavingId = account.me?.id;
+  if (leavingId) await removeSecure(groupKeysService(leavingId)).catch(() => undefined);
+  groups.resetGroups();
   await forgetCachedAccount();
   await accountApi.resetAccount();
   e2ee.resetE2ee();

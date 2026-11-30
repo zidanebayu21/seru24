@@ -17,6 +17,7 @@ import {
   sliceMessagesPage,
 } from './chat-core'
 import { randomId } from './crypto'
+import { safeFileName, type FileMessageBody } from './file-core'
 import type { GroupMessage, GroupResult } from './group-core'
 import { MAX_PINS, addPin, canPin, parsePins, pinsNewestFirst, pinsStorageKey, prunePins, removePin } from './pin-core'
 
@@ -36,6 +37,10 @@ export interface GroupLine {
   pending: boolean
   failed: string
   replyTo: string | null
+  /** Lampiran (pesan kind 'file'); text berisi label "📎 nama" supaya balasan dan pencarian tetap bekerja. */
+  file: FileMessageBody | null
+  /** Status unggah yang sedang berjalan (mis. "Mengunggah 34%"); kosong bila tidak ada. */
+  progress: string
 }
 
 export interface GroupChatSnapshot {
@@ -58,18 +63,23 @@ export interface GroupChatStore {
   clear: (upToSeq: number) => Promise<void>
 }
 
+/** Parameter RPC seru24_send_group_message hasil enkripsi. */
+interface GroupSendParams extends Record<string, unknown> {
+  p_client_msg_id: string
+  p_ciphertext: string
+  p_nonce: string
+  p_sender_key_version: number
+  p_key_epoch: number
+}
+
 export interface GroupChatDeps {
   conversationId: string
   myId: () => string | undefined
   groups: {
-    encryptText: (conversationId: string, keyEpoch: number, text: string, clientMsgId?: string) => Promise<Record<string, unknown> & {
-      p_client_msg_id: string
-      p_ciphertext: string
-      p_nonce: string
-      p_sender_key_version: number
-      p_key_epoch: number
-    }>
+    encryptText: (conversationId: string, keyEpoch: number, text: string, clientMsgId?: string) => Promise<GroupSendParams>
+    encryptFile: (conversationId: string, keyEpoch: number, file: FileMessageBody, clientMsgId?: string) => Promise<GroupSendParams & { p_kind: string; p_attachment_id: string }>
     decryptText: (message: GroupMessage) => Promise<string | null>
+    decryptFile: (message: GroupMessage) => Promise<FileMessageBody | null>
     fetchMessages: (conversationId: string, opts?: { afterSeq?: number; beforeSeq?: number; limit?: number }) => Promise<GroupMessage[]>
   }
   rpc: <T>(fn: string, args?: Record<string, unknown>) => Promise<T>
@@ -81,6 +91,8 @@ export interface GroupChatDeps {
   refreshEpoch: () => Promise<number>
   /** Beri tahu server agar mengirim push ke anggota (best-effort). */
   notifySent?: (conversationId: string, messageId: string) => void
+  /** Hapus file di server dan Drive (hanya pengunggah); dipanggil saat pesan file dihapus atau gagal terkirim. */
+  deleteRemoteFile?: (id: string) => Promise<void>
   /** Awalan kunci penyimpanan pin; web memakai "seru24:" agar seragam dengan chat 1-ke-1. */
   pinKeyPrefix?: string
 }
@@ -144,21 +156,28 @@ export const createGroupChat = (deps: GroupChatDeps) => {
   const pinStorageKey = () => `${deps.pinKeyPrefix ?? ''}${pinsStorageKey(deps.myId() ?? '', conversationId)}`
   const live = (m: GroupMessage) => !deletedIds.has(m.client_msg_id) && m.seq > clearedUpToSeq
 
-  const toLine = async (m: GroupMessage): Promise<GroupLine> => ({
-    key: m.client_msg_id,
-    id: m.id,
-    seq: m.seq,
-    senderId: m.sender_id,
-    mine: m.sender_id === deps.myId(),
-    sender: (m.sender_id && labels.get(m.sender_id)) || 'Mantan anggota',
-    text: await deps.groups.decryptText(m),
-    createdAt: messageTime(m),
-    revised: Boolean(m.offline_sent_at),
-    deleted: Boolean(m.deleted_at),
-    pending: false,
-    failed: '',
-    replyTo: m.reply_to,
-  })
+  const fileLabel = (file: FileMessageBody) => `📎 ${file.name}`
+
+  const toLine = async (m: GroupMessage): Promise<GroupLine> => {
+    const file = await deps.groups.decryptFile(m)
+    return {
+      key: m.client_msg_id,
+      id: m.id,
+      seq: m.seq,
+      senderId: m.sender_id,
+      mine: m.sender_id === deps.myId(),
+      sender: (m.sender_id && labels.get(m.sender_id)) || 'Mantan anggota',
+      text: file ? fileLabel(file) : await deps.groups.decryptText(m),
+      createdAt: messageTime(m),
+      revised: Boolean(m.offline_sent_at),
+      deleted: Boolean(m.deleted_at),
+      pending: false,
+      failed: '',
+      replyTo: m.reply_to,
+      file,
+      progress: '',
+    }
+  }
 
   /** Nama pengirim pada gelembung; dipanggil ulang saat daftar anggota berubah. */
   const setMembers = async (members: Array<{ user_id: string; username: string; display_name: string }>) => {
@@ -342,10 +361,16 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     pending: true,
     failed: '',
     replyTo,
+    file: null,
+    progress: '',
   })
 
-  const deliver = async (line: GroupLine, text: string, retry: boolean): Promise<void> => {
-    const params = { ...(await deps.groups.encryptText(conversationId, deps.epoch(), text)), p_reply_to: line.replyTo }
+  /** content: teks, atau file yang sudah diunggah. */
+  const deliver = async (line: GroupLine, content: string | FileMessageBody, retry: boolean): Promise<void> => {
+    const sealed = typeof content === 'string'
+      ? await deps.groups.encryptText(conversationId, deps.epoch(), content)
+      : await deps.groups.encryptFile(conversationId, deps.epoch(), content)
+    const params = { ...sealed, p_reply_to: line.replyTo }
     line.key = params.p_client_msg_id
     const result = await deps.rpc<SendResult>('seru24_send_group_message', params)
     if (result.ok) {
@@ -359,7 +384,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
         sender_id: deps.myId() ?? null,
         seq: line.seq,
         client_msg_id: params.p_client_msg_id,
-        kind: 'text',
+        kind: typeof content === 'string' ? 'text' : 'file',
         ciphertext: params.p_ciphertext,
         nonce: params.p_nonce,
         sender_key_version: params.p_sender_key_version,
@@ -377,7 +402,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     }
     if ((result.code === 'stale_epoch' || result.code === 'stale_key') && !retry) {
       await deps.refreshEpoch()
-      return deliver(line, text, true)
+      return deliver(line, content, true)
     }
     line.pending = false
     line.failed = GROUP_SEND_ERRORS[result.code ?? ''] ?? 'Pesan gagal dikirim'
@@ -400,12 +425,40 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     emit()
   }
 
+  /**
+   * Kirim satu file: gelembung "mengirim…" tampil seketika, upload melaporkan progres lewat onProgress, lalu pesan
+   * berisi kunci file (terenkripsi grup) dikirim. File yang sudah terunggah tapi pesannya gagal dihapus dari server.
+   */
+  const sendFile = async (name: string, upload: (onProgress: (status: string) => void) => Promise<FileMessageBody>, replyTo: string | null = null) => {
+    const line = pendingLine(`📎 ${safeFileName(name)}`, replyTo)
+    lines.push(line)
+    emit()
+    let uploaded: FileMessageBody | null = null
+    try {
+      uploaded = await upload((status) => {
+        line.progress = status
+        emit()
+      })
+      line.file = uploaded
+      line.progress = ''
+      await deliver(line, uploaded, false)
+    } catch (error) {
+      line.pending = false
+      line.failed = error instanceof Error && error.message ? error.message : 'File gagal dikirim'
+    }
+    line.progress = ''
+    if (line.failed && uploaded) deps.deleteRemoteFile?.(uploaded.id).catch(() => undefined)
+    lines = [...lines]
+    emit()
+  }
+
   /** Hapus pesan sendiri untuk semua anggota. Cache lokal disamakan agar ciphertext tidak tertinggal. */
   const remove = async (key: string): Promise<boolean> => {
     const line = lines.find((l) => l.key === key)
     if (!line?.id) return false
     const ok = await deps.rpc<boolean>('seru24_delete_message', { p_message_id: line.id }).catch(() => false)
     if (!ok) return false
+    if (line.file) await deps.deleteRemoteFile?.(line.file.id).catch(() => undefined)
     const cached = all.find((m) => m.client_msg_id === key)
     if (cached) await upsert(markMessageDeleted(cached))
     else {
@@ -467,6 +520,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     refreshReads,
     resync,
     send,
+    sendFile,
     remove,
     quote,
     setMembers,

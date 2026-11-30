@@ -29,6 +29,7 @@ export const openGroupChat = (
     epoch: epoch.current,
     refreshEpoch: epoch.refresh,
     notifySent: notifyMessageSent,
+    deleteRemoteFile,
     pinKeyPrefix: 'seru24:',
   })
 }

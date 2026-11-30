@@ -73,6 +73,7 @@ import type { PeerPresence } from '../../../web/shared/presence-core';
 import { downloadFile, findSavedFile, openSavedFile, pickFiles, uploadFile, type PickedFile } from '../lib/files';
 import { notifyMessageSent } from '../lib/notify';
 import { onVoiceState, pauseVoice, playVoice, resumeVoice, stopVoice, type VoiceState } from '../lib/audio';
+import { useDraft } from '../lib/draft';
 import { Button } from '../components/Button';
 import { CallBar } from '../components/CallBar';
 import { callQualityOption } from '../../../web/shared/call-quality-core';
@@ -148,6 +149,7 @@ export const ChatScreen = ({ conversation: initial, onBack }: Props) => {
   const presenceRef = useRef<ReturnType<typeof openConversationPresence>>(null);
   const voiceCall = useVoiceCall(presenceRef, conversation.id);
   const [draft, setDraft] = useState('');
+  useDraft(conversation.id, draft, setDraft);
   const [error, setError] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
   const [actionsFor, setActionsFor] = useState<Bubble | null>(null);

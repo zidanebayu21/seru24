@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, StatusBar, View } from 'react-native';
+import { ActivityIndicator, AppState, BackHandler, StatusBar, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import type { Conversation } from '../../web/shared/chat-core';
 import { loadCachedAccount, restoreSession, setRealtimeActive, type RestoreStatus } from './lib/core';
@@ -84,6 +84,18 @@ const App = () => {
   }, []);
 
   useEffect(() => onThemeChange(() => setThemeTick(themeVersion())), []);
+
+  // Tombol back: kembali satu layar, bukan keluar app. Dari daftar chat dibiarkan keluar (return false).
+  // chat dan group menangani back sendiri (menutup panel dulu).
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (screen.name === 'nearbyChat') setScreen({ name: 'nearby' });
+      else if (screen.name === 'nearby' || screen.name === 'newGroup') setScreen({ name: 'list' });
+      else return false;
+      return true;
+    });
+    return () => sub.remove();
+  }, [screen]);
 
   useEffect(() => {
     activeConversation.current = screen.name === 'chat' ? screen.conversation.id : screen.name === 'group' ? screen.groupId : null;

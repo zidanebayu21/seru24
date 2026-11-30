@@ -1,7 +1,7 @@
 import { createGroupChat } from '../../../web/shared/group-chat-core';
 import type { GroupMessage } from '../../../web/shared/group-core';
 import { clearLocalConversation, loadLocalConversationState, saveLocalMessages } from './chatStorage';
-import { account, groups, readSetting, rpc, writeSetting } from './core';
+import { account, deleteRemoteFile, groups, readSetting, rpc, writeSetting } from './core';
 import { notifyMessageSent } from './notify';
 
 export type { GroupChatSnapshot, GroupLine } from '../../../web/shared/group-chat-core';
@@ -26,5 +26,6 @@ export const openGroupChat = (conversationId: string, epoch: { current: () => nu
     epoch: epoch.current,
     refreshEpoch: epoch.refresh,
     notifySent: notifyMessageSent,
+    deleteRemoteFile,
   });
 };

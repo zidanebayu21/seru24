@@ -1,4 +1,5 @@
 import { peerLabel, type Conversation } from '#shared/chat-core'
+import { fromBase64, toBase64 } from '#shared/crypto'
 import type { ChatMessage } from '#shared/e2ee-core'
 
 /** Pesan yang bisa dicache: chat 1-ke-1 (ChatMessage) dan grup (GroupMessage); isinya tetap ciphertext. */
@@ -8,7 +9,7 @@ interface CachedRow {
 }
 
 const CHAT_DB_NAME = 'seru24_chat_cache'
-const CHAT_DB_VERSION = 1
+const CHAT_DB_VERSION = 2
 const KEYRING_DB_NAME = 'seru24'
 const KEYRING_STORE = 'keyring'
 const VISITOR_KEY_STORAGE = 'seru24:visitor-key'
@@ -19,6 +20,7 @@ const STORES = {
   messages: 'messages',
   deletedMsgs: 'deleted_msgs',
   clearedConv: 'cleared_conv',
+  groupKeys: 'group_keys',
 } as const
 
 interface EncryptedRecord {
@@ -92,6 +94,10 @@ const openChatDb = (): Promise<IDBDatabase> =>
       if (!db.objectStoreNames.contains(STORES.clearedConv)) {
         const clrStore = db.createObjectStore(STORES.clearedConv, { keyPath: 'cacheKey' })
         clrStore.createIndex('by_user', 'userId', { unique: false })
+      }
+      if (!db.objectStoreNames.contains(STORES.groupKeys)) {
+        const keyStore = db.createObjectStore(STORES.groupKeys, { keyPath: 'cacheKey' })
+        keyStore.createIndex('by_user', 'userId', { unique: false })
       }
     }
     request.onsuccess = () => {
@@ -269,6 +275,44 @@ export const saveLocalMessages = async <T extends CachedRow = ChatMessage>(
   })
 }
 
+/**
+ * Group key terverifikasi di perangkat ini, dibungkus wrap key yang sama dengan cache pesan (AES-GCM, tidak bisa diekspor),
+ * supaya pesan grup yang pernah dimuat terbaca lagi tanpa jaringan. OWASP ASVS V6.4.1.
+ */
+export const saveLocalGroupKey = async (userId: string, conversationId: string, keyEpoch: number, key: Uint8Array): Promise<void> => {
+  if (!isSupported() || !userId || !conversationId) return
+  const encoded = toBase64(key) // disalin sekarang: memori kunci bisa dinolkan sebelum transaksi selesai
+  await withDb(async (db) => {
+    const wrapKey = await getOrCreateWrapKey(db, userId)
+    const sealed = await sealJson(wrapKey, encoded)
+    const tx = db.transaction(STORES.groupKeys, 'readwrite')
+    tx.objectStore(STORES.groupKeys).put({
+      cacheKey: `${userId}:${conversationId}:${keyEpoch}`,
+      userId,
+      conversationId,
+      iv: sealed.iv,
+      data: sealed.data,
+      updatedAt: Date.now(),
+    })
+    await idbTxDone(tx)
+  })
+}
+
+export const loadLocalGroupKey = async (userId: string, conversationId: string, keyEpoch: number): Promise<Uint8Array | null> => {
+  if (!isSupported() || !userId || !conversationId) return null
+  return withDb(async (db) => {
+    const wrapKey = await idbReq<CryptoKey | undefined>(
+      db.transaction(STORES.wrapKeys, 'readonly').objectStore(STORES.wrapKeys).get(userId),
+    )
+    if (!wrapKey) return null
+    const record = await idbReq<EncryptedRecord | undefined>(
+      db.transaction(STORES.groupKeys, 'readonly').objectStore(STORES.groupKeys).get(`${userId}:${conversationId}:${keyEpoch}`),
+    )
+    const encoded = record ? await openJson<string>(wrapKey, record.iv, record.data) : null
+    return encoded ? fromBase64(encoded) : null
+  })
+}
+
 /** Muat pesan lokal dan daftar penanda pesan yang pernah dihapus lokal untuk satu percakapan. */
 export const loadLocalConversationState = async <T extends CachedRow = ChatMessage>(
   userId: string,
@@ -361,7 +405,7 @@ export const clearLocalConversation = async (
 export const clearAllLocalChats = async (userId?: string): Promise<void> => {
   if (!isSupported()) return
   await withDb(async (db) => {
-    const storeNames = [STORES.conversations, STORES.messages, STORES.deletedMsgs, STORES.clearedConv]
+    const storeNames = [STORES.conversations, STORES.messages, STORES.deletedMsgs, STORES.clearedConv, STORES.groupKeys]
     const tx = db.transaction(storeNames, 'readwrite')
     if (userId) {
       await Promise.all(storeNames.map((name) => deleteByUserIndex(tx.objectStore(name), userId)))
@@ -451,6 +495,7 @@ export const resetFullLocalStorage = async (options?: { includeKeyring?: boolean
     STORES.messages,
     STORES.deletedMsgs,
     STORES.clearedConv,
+    STORES.groupKeys,
   ])
 
   if (includeKeyring) {

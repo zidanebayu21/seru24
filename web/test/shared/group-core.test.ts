@@ -3,7 +3,8 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js'
 import { generateKeyPair, toBase64 } from '../../shared/crypto'
 import { generateGroupKey, groupKeyCheck, wrapGroupKey } from '../../shared/group-crypto'
-import { createGroups, type GroupMessage } from '../../shared/group-core'
+import { createGroups, type GroupKeyCache, type GroupMessage } from '../../shared/group-core'
+import type { FileMessageBody } from '../../shared/file-core'
 
 // Server palsu di memori: meniru kontrak RPC seru24_*group* (envelope per anggota, epoch, penghapusan envelope).
 const USERS = ['alice', 'bob', 'carol', 'dave'] as const
@@ -36,7 +37,7 @@ const setup = () => {
     }
   }
 
-  const clientFor = (uid: User) => {
+  const clientFor = (uid: User, keyCache?: GroupKeyCache) => {
     const rpc = vi.fn(async (fn: string, args: any = {}) => {
       db.calls.push({ fn, args })
       switch (fn) {
@@ -82,7 +83,7 @@ const setup = () => {
       }
     })
     const me = { id: uid, username: uid, display_name: uid, has_keys: true, key_version: 1 }
-    return createGroups({ rpc: rpc as any, getKeyring: () => ({ 1: pairs[uid].secretKey }), getMe: () => me })
+    return createGroups({ rpc: rpc as any, getKeyring: () => ({ 1: pairs[uid].secretKey }), getMe: () => me, keyCache })
   }
   return { db, pairs, clientFor }
 }
@@ -114,6 +115,55 @@ describe('createGroups', () => {
     expect(params.p_sender_key_version).toBe(1)
     expect(await bob.decryptText(asMessage(db, params, 'alice'))).toBe('halo semua')
     expect(await clientFor('carol').decryptText(asMessage(db, params, 'alice'))).toBe('halo semua')
+  })
+
+  it('file: kunci file ikut terenkripsi di pesan grup; anggota lain membukanya, kind yang ditukar ditolak', async () => {
+    const { db, clientFor } = setup()
+    const alice = clientFor('alice')
+    await alice.createGroup('Tim Seru', ['bob'])
+    const file: FileMessageBody = {
+      id: 'f0000000-0000-4000-8000-000000000009', name: 'laporan.pdf', mime: 'application/pdf', size: 99,
+      key: 'A'.repeat(43) + '=', iv: 'B'.repeat(16),
+    }
+    const params = await alice.encryptFile(db.conversationId, 1, file)
+    expect(params).toMatchObject({ p_kind: 'file', p_attachment_id: file.id })
+    expect(JSON.stringify(params)).not.toContain(file.key)
+
+    const message = { ...asMessage(db, params, 'alice'), kind: 'file' as const }
+    expect(await clientFor('bob').decryptFile(message)).toEqual(file)
+    expect(await clientFor('bob').decryptText(message)).toBeNull()
+    // kind ikut di AAD: pesan file yang diklaim sebagai teks (atau sebaliknya) tidak terbuka
+    expect(await clientFor('bob').decryptFile({ ...message, kind: 'text' })).toBeNull()
+  })
+
+  it('cache kunci: pesan yang sudah pernah dibuka tetap terbaca tanpa jaringan', async () => {
+    const { db, pairs, clientFor } = setup()
+    await clientFor('alice').createGroup('Tim Seru', ['bob'])
+    const params = await clientFor('alice').encryptText(db.conversationId, 1, 'sudah pernah dibaca')
+    const message = asMessage(db, params, 'alice')
+
+    const stored = new Map<string, Uint8Array>()
+    const keyCache: GroupKeyCache = {
+      get: async (conversationId, epoch) => stored.get(`${conversationId}:${epoch}`) ?? null,
+      set: async (conversationId, epoch, key) => void stored.set(`${conversationId}:${epoch}`, Uint8Array.from(key)),
+    }
+    expect(await clientFor('bob', keyCache).decryptText(message)).toBe('sudah pernah dibaca')
+    expect(stored.size).toBe(1)
+
+    const offline = createGroups({
+      rpc: vi.fn(async () => { throw new Error('offline') }) as any,
+      getKeyring: () => ({ 1: pairs.bob.secretKey }),
+      getMe: () => ({ id: 'bob', username: 'bob', display_name: 'bob', has_keys: true, key_version: 1 }),
+      keyCache,
+    })
+    expect(await offline.decryptText(message)).toBe('sudah pernah dibaca')
+    // tanpa cache dan tanpa jaringan, pesan yang sama tidak bisa dibuka
+    const nothing = createGroups({
+      rpc: vi.fn(async () => { throw new Error('offline') }) as any,
+      getKeyring: () => ({ 1: pairs.bob.secretKey }),
+      getMe: () => ({ id: 'bob', username: 'bob', display_name: 'bob', has_keys: true, key_version: 1 }),
+    })
+    expect(await nothing.decryptText(message)).toBeNull()
   })
 
   it('pesan yang diubah atau diklaim pengirim lain tidak terbuka', async () => {

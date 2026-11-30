@@ -2,6 +2,7 @@
 // Chat grup E2EE. Logika pesan (cache, pesan lama, balas, hapus, pin) ada di shared/group-chat-core.ts;
 // group key dibuka di perangkat ini (shared/group-core.ts) dan selalu dicek dengan key_check.
 import { MAX_TEXT_LENGTH } from '#shared/crypto'
+import { createTransferMeter, splitByFileLimit } from '#shared/file-core'
 import { CHAT_PREFETCH_OFFSET, bubbleStatus, formatClock, formatDayLabel, formatTime, isSameDay, replySnippet } from '#shared/chat-core'
 import { searchMessages } from '#shared/search-core'
 import { MAX_PINS } from '#shared/pin-core'
@@ -15,6 +16,7 @@ const members = ref<GroupMember[]>([])
 const requests = ref<Array<{ user_id: string; username: string; display_name: string }>>([])
 const snap = shallowRef<GroupChatSnapshot>({ lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, readSeq: 0 })
 const draft = ref('')
+keepDraft(id, draft)
 const replyingTo = ref<GroupLine | null>(null)
 const error = ref('')
 const info = ref('')
@@ -123,13 +125,15 @@ const loadInfo = async () => {
 }
 
 const load = async () => {
+  // cache pesan (dan kunci grup di perangkat) tampil tanpa menunggu info grup dari jaringan
+  const info = loadInfo().catch(() => { error.value = 'Gagal memuat grup' })
   try {
-    await loadInfo()
     await chat.init()
     await scrollToBottom()
   } catch {
     error.value = 'Gagal memuat grup'
   }
+  await info
 }
 
 let resyncing = false
@@ -185,6 +189,52 @@ const send = async () => {
   await scrollToBottom()
   await sending
   await scrollToBottom()
+}
+
+// ---- file ----
+const fileInput = ref<HTMLInputElement | null>(null)
+const downloads = ref<Record<string, { progress: string; fraction?: number }>>({})
+
+/** Dokumen dikirim satu per satu: enkripsi + unggah per potongan, lalu pesan berisi kunci file (terenkripsi grup). */
+const sendPickedFiles = async (files: File[]) => {
+  if (!group.value || files.length === 0) return
+  error.value = ''
+  const { allowed, message } = splitByFileLimit(files)
+  if (message) window.alert(message)
+  const replyTo = replyingTo.value?.id ?? null
+  if (allowed.length) replyingTo.value = null
+  for (const file of allowed) {
+    const meter = createTransferMeter('Mengunggah')
+    const sending = chat.sendFile(file.name, (onProgress) => {
+      onProgress('Mengenkripsi…')
+      return uploadFile(id, file, (done, total) => onProgress(meter(done, total).label))
+    }, replyTo)
+    await scrollToBottom()
+    await sending
+  }
+  await scrollToBottom()
+}
+
+const onFilesPicked = async (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+  await sendPickedFiles(files)
+}
+
+const download = async (l: GroupLine) => {
+  if (!l.file || downloads.value[l.key]?.progress) return
+  const meter = createTransferMeter('Mengunduh')
+  downloads.value = { ...downloads.value, [l.key]: { progress: 'Mengunduh…' } }
+  try {
+    await downloadFile(l.file, (done, total) => {
+      const { label, fraction } = meter(done, total)
+      downloads.value = { ...downloads.value, [l.key]: { progress: label, fraction } }
+    })
+  } catch {
+    error.value = 'Dokumen gagal diunduh'
+  }
+  downloads.value = { ...downloads.value, [l.key]: { progress: '' } }
 }
 
 const startReply = (l: GroupLine) => {
@@ -360,27 +410,38 @@ const report = async () => {
       </p>
       <h2>{{ group.member_count }} anggota</h2>
       <ul class="members">
-        <li v-for="m in members" :key="m.user_id" class="row wrap">
-          <span class="grow">{{ m.display_name || `@${m.username}` }} <span class="muted">@{{ m.username }} · {{ m.role }}</span></span>
-          <template v-if="m.user_id !== account.me?.id">
-            <template v-if="m.role !== 'owner'">
-              <button v-if="isOwner" type="button" :disabled="busy" @click="setRole(m, m.role === 'admin' ? 'member' : 'admin')">
-                {{ m.role === 'admin' ? 'Cabut admin' : 'Jadikan admin' }}
-              </button>
-              <button v-if="isOwner" type="button" :disabled="busy" @click="setRole(m, 'owner')">Pindah pemilik</button>
-              <button v-if="isAdmin && (isOwner || m.role === 'member')" type="button" class="danger" :disabled="busy" @click="remove(m)">Keluarkan</button>
-            </template>
-            <button type="button" :disabled="busy" @click="reportTarget = reportTarget === m.user_id ? '' : m.user_id">Laporkan</button>
-          </template>
+        <li v-for="m in members" :key="m.user_id" class="member">
+          <div class="row">
+            <span class="grow">{{ m.display_name || `@${m.username}` }} <span class="muted">@{{ m.username }} · {{ m.role }}</span></span>
+            <button
+              v-if="m.user_id !== account.me?.id"
+              type="button"
+              class="icon-report"
+              :class="{ on: reportTarget === m.user_id }"
+              :disabled="busy"
+              :aria-label="`Laporkan ${m.display_name || m.username}`"
+              title="Laporkan"
+              @click="reportTarget = reportTarget === m.user_id ? '' : m.user_id"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7.5v5.5" /><path d="M12 16.5h.01" /></svg>
+            </button>
+          </div>
+          <div v-if="m.user_id !== account.me?.id && m.role !== 'owner' && (isOwner || isAdmin)" class="row wrap">
+            <button v-if="isOwner" type="button" :disabled="busy" @click="setRole(m, m.role === 'admin' ? 'member' : 'admin')">
+              {{ m.role === 'admin' ? 'Cabut admin' : 'Jadikan admin' }}
+            </button>
+            <button v-if="isOwner" type="button" :disabled="busy" @click="setRole(m, 'owner')">Pindah pemilik</button>
+            <button v-if="isAdmin && (isOwner || m.role === 'member')" type="button" class="danger" :disabled="busy" @click="remove(m)">Keluarkan</button>
+          </div>
+          <div v-if="reportTarget === m.user_id" class="row wrap">
+            <select v-model="reportReason" aria-label="Alasan laporan">
+              <option value="">Laporkan karena…</option>
+              <option v-for="r in REPORT_REASONS" :key="r.value" :value="r.value">{{ r.label }}</option>
+            </select>
+            <button type="button" :disabled="!reportReason" @click="report">Kirim laporan</button>
+          </div>
         </li>
       </ul>
-      <div v-if="reportTarget" class="row wrap">
-        <select v-model="reportReason" aria-label="Alasan laporan">
-          <option value="">Laporkan karena…</option>
-          <option v-for="r in REPORT_REASONS" :key="r.value" :value="r.value">{{ r.label }}</option>
-        </select>
-        <button type="button" :disabled="!reportReason" @click="report">Kirim laporan</button>
-      </div>
 
       <template v-if="isAdmin">
         <form class="row" @submit.prevent="addByUsername">
@@ -427,6 +488,14 @@ const report = async () => {
             <span>{{ chat.quote(l).snippet }}</span>
           </div>
           <p v-if="l.deleted" class="muted"><em>Pesan dihapus</em></p>
+          <FileCard
+            v-else-if="l.file"
+            :file="l.file"
+            :progress="l.progress || downloads[l.key]?.progress"
+            :fraction="downloads[l.key]?.fraction"
+            :pending="l.pending"
+            @download="download(l)"
+          />
           <p v-else-if="l.text === null" class="muted"><em>Pesan tidak dapat dibuka</em></p>
           <p v-else class="text">{{ l.text }}</p>
           <div class="foot row">
@@ -467,6 +536,11 @@ const report = async () => {
       <button type="button" class="icon-del" aria-label="Batal membalas" title="Batal" @click="replyingTo = null">&times;</button>
     </div>
     <form class="composer row" @submit.prevent="send">
+      <label for="group-file-input" class="sr-only">Lampirkan file</label>
+      <input id="group-file-input" ref="fileInput" type="file" multiple hidden @change="onFilesPicked">
+      <button type="button" class="attach" aria-label="Kirim dokumen" title="Kirim dokumen (maks 50 MB per file)" @click="fileInput?.click()">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9" /></svg>
+      </button>
       <label for="group-message-draft" class="sr-only">Tulis pesan</label>
       <textarea
         id="group-message-draft"
@@ -497,7 +571,12 @@ const report = async () => {
 .panel .row input { flex: 1; }
 .warn { margin: 0; color: var(--danger); font-size: 14px; }
 .danger { color: var(--danger); }
-.members { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.members { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
+.member { display: grid; gap: 6px; }
+.attach { display: grid; place-items: center; flex: none; width: 40px; min-height: 40px; height: 40px; padding: 0; border-radius: 50%; border-color: transparent; background: transparent; color: var(--muted); }
+.attach:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+.icon-report { background: none; border: 0; padding: 2px; color: var(--muted); cursor: pointer; line-height: 0; }
+.icon-report.on { color: var(--accent); }
 .pin-top { display: flex; align-items: center; gap: 8px; width: 100%; background: none; border: 0; padding: 0; color: inherit; text-align: left; }
 .pin-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hits { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; max-height: 38vh; overflow-y: auto; }

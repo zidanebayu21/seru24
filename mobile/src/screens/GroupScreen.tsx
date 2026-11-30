@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Platform, Pressable, Share, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, BackHandler, FlatList, KeyboardAvoidingView, Platform, Pressable, Share, Text, TextInput, View } from 'react-native';
 import { MAX_TEXT_LENGTH } from '../../../web/shared/crypto';
+import { createTransferMeter, splitByFileLimit } from '../../../web/shared/file-core';
 import { bubbleStatus, formatClock, formatDayLabel, formatTime, isSameDay, replySnippet, type FoundUser } from '../../../web/shared/chat-core';
 import type { GroupMember, GroupResult, GroupRole, GroupSummary } from '../../../web/shared/group-core';
 import { MAX_PINS } from '../../../web/shared/pin-core';
 import { searchMessages } from '../../../web/shared/search-core';
 import { API_BASE_URL } from '../env';
-import { account, groups, inbox, rpc } from '../lib/core';
+import { account, groups, inbox, readSetting, rpc, writeSetting } from '../lib/core';
 import { openGroupChat, type GroupChatSnapshot, type GroupLine } from '../lib/groupChat';
+import { useDraft } from '../lib/draft';
 import { Button } from '../components/Button';
+import { FileCard } from '../components/FileCard';
+import { downloadFile, findSavedFile, openSavedFile, pickFiles, uploadFile, type PickedFile } from '../lib/files';
 import { colors, themed, ui } from '../theme';
 
 interface Props {
@@ -41,6 +45,14 @@ const TOP_LOAD_PX = 80;
 
 const explain = (res: GroupResult, fallback: string) => GROUP_ERRORS[res.code ?? ''] ?? fallback;
 
+interface DownloadState {
+  progress: string;
+  fraction?: number;
+  savedUri: string | null;
+}
+
+const SAVED_NOTE = 'Tersimpan di Download/seru24';
+
 export const GroupScreen = ({ groupId, onBack }: Props) => {
   const [group, setGroup] = useState<GroupSummary | null>(null);
   const [title, setTitle] = useState('Grup');
@@ -48,6 +60,8 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   const [requests, setRequests] = useState<Array<{ user_id: string; username: string; display_name: string }>>([]);
   const [snap, setSnap] = useState<GroupChatSnapshot>(EMPTY);
   const [draft, setDraft] = useState('');
+  const [downloads, setDownloads] = useState<Record<string, DownloadState>>({});
+  useDraft(groupId, draft, setDraft);
   const [replyingTo, setReplyingTo] = useState<GroupLine | null>(null);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
@@ -74,9 +88,12 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     const current = await groups.getGroup(groupId);
     setGroup(current);
     groupRef.current = current;
-    setTitle((await groups.groupName(current)) ?? 'Grup (kunci tidak tersedia)');
+    const name = (await groups.groupName(current)) ?? 'Grup (kunci tidak tersedia)';
+    setTitle(name);
     const list = await groups.getMembers(groupId);
     setMembers(list);
+    // judul dan anggota terakhir disimpan di perangkat supaya grup yang pernah dibuka tampil lengkap tanpa jaringan
+    void writeSetting(`group.meta.${account.me?.id}.${groupId}`, JSON.stringify({ title: name, members: list }));
     const admin = current.role === 'owner' || current.role === 'admin';
     setRequests(admin ? await groups.listJoinRequests(groupId) : []);
     return list;
@@ -98,11 +115,20 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
 
   useEffect(() => {
     const stopSnapshot = chat.subscribe(setSnap);
-    loadInfo()
-      .then(list => chat.setMembers(list))
-      .then(() => chat.init())
-      .then(scrollToEnd)
-      .catch(() => setError('Gagal memuat grup'));
+    // cache pesan, kunci grup, judul, dan anggota tampil tanpa menunggu jaringan
+    void readSetting(`group.meta.${account.me?.id}.${groupId}`).then(raw => {
+      if (!raw || groupRef.current) return; // info dari server sudah masuk: lebih baru dari cache
+      try {
+        const meta = JSON.parse(raw) as { title: string; members: GroupMember[] };
+        setTitle(meta.title);
+        setMembers(meta.members);
+        return chat.setMembers(meta.members);
+      } catch {
+        // cache rusak: diabaikan
+      }
+    });
+    loadInfo().then(list => chat.setMembers(list)).catch(() => undefined);
+    chat.init().then(scrollToEnd).catch(() => setError('Gagal memuat grup'));
     const stop = inbox.onInbox((event, payload) => {
       if (payload.conversation_id !== groupId) return;
       if (event === 'group_update') {
@@ -130,6 +156,59 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     scrollToEnd();
     await sending;
     scrollToEnd();
+  };
+
+  /** Dokumen dikirim satu per satu: enkripsi + unggah per potongan, lalu pesan berisi kunci file (terenkripsi grup). */
+  const attachFiles = async () => {
+    if (!groupRef.current) return;
+    setError('');
+    const picked = await pickFiles().catch(() => [] as PickedFile[]);
+    const { allowed, message } = splitByFileLimit(picked);
+    if (message) Alert.alert('File terlalu besar', message);
+    const replyTo = replyingTo?.id ?? null;
+    if (allowed.length) setReplyingTo(null);
+    stickRef.current = true;
+    for (const file of allowed) {
+      const sending = chat.sendFile(file.name, async onProgress => {
+        const meter = createTransferMeter('Mengunggah');
+        onProgress('Mengenkripsi…');
+        return uploadFile(groupId, file, (done, total) => onProgress(meter(done, total).label));
+      }, replyTo);
+      scrollToEnd();
+      await sending;
+    }
+    scrollToEnd();
+  };
+
+  const patchDownload = (key: string, patch: Partial<DownloadState>) =>
+    setDownloads(current => ({ ...current, [key]: { ...(current[key] ?? { progress: '', savedUri: null }), ...patch } }));
+
+  /** Sudah tersimpan di HP: langsung buka; bila filenya sudah dihapus dari HP, unduh ulang. */
+  const openOrDownload = async (line: GroupLine) => {
+    const file = line.file;
+    if (!file) return;
+    const state = downloads[line.key];
+    if (state?.savedUri) {
+      const still = await findSavedFile(file.id);
+      if (still) {
+        await openSavedFile(still, file.mime).catch(() => setError('Tidak ada aplikasi untuk membuka file ini'));
+        return;
+      }
+    } else if (state?.progress) {
+      return;
+    }
+    patchDownload(line.key, { savedUri: null, progress: 'Mengunduh…', fraction: undefined });
+    try {
+      const meter = createTransferMeter('Mengunduh');
+      const uri = await downloadFile(file, (done, total) => {
+        const { label, fraction } = meter(done, total);
+        patchDownload(line.key, { progress: label, fraction });
+      });
+      patchDownload(line.key, { progress: SAVED_NOTE, savedUri: uri, fraction: undefined });
+    } catch {
+      patchDownload(line.key, { progress: '', fraction: undefined });
+      setError('Dokumen gagal diunduh');
+    }
   };
 
   const showActions = (line: GroupLine) => {
@@ -248,6 +327,18 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     if (await run(() => groups.leave(groupId), 'Gagal keluar dari grup')) onBack();
   };
 
+  // tombol back: tutup panel/pencarian/pin yang terbuka dulu, baru kembali ke daftar chat
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (panel) setPanel(false);
+      else if (searchOpen) setSearchOpen(false);
+      else if (pinsOpen) setPinsOpen(false);
+      else onBack();
+      return true;
+    });
+    return () => sub.remove();
+  }, [panel, searchOpen, pinsOpen, onBack]);
+
   const report = async (reason: string) => {
     const res = await rpc<{ ok: boolean }>('seru24_report_user', { p_target: reportTarget, p_reason: reason }).catch(() => ({ ok: false }));
     setInfo(res.ok ? 'Laporan terkirim' : '');
@@ -257,13 +348,13 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
 
   const memberActions = (m: GroupMember) => {
     if (m.user_id === account.me?.id) return null;
+    if (m.role === 'owner' || !isAdmin) return null;
     const role: GroupRole = m.role === 'admin' ? 'member' : 'admin';
     return (
       <View style={[ui.row, styles.wrap]}>
-        {m.role !== 'owner' && isOwner ? <Button label={m.role === 'admin' ? 'Cabut admin' : 'Jadikan admin'} variant="plain" busy={busy} onPress={() => void run(() => groups.setRole(groupId, m.user_id, role), 'Gagal mengubah peran', 'Peran diubah')} /> : null}
-        {m.role !== 'owner' && isOwner ? <Button label="Pindah pemilik" variant="plain" busy={busy} onPress={() => void run(() => groups.setRole(groupId, m.user_id, 'owner'), 'Gagal memindahkan pemilik', 'Kepemilikan dipindahkan')} /> : null}
-        {m.role !== 'owner' && isAdmin && (isOwner || m.role === 'member') ? <Button label="Keluarkan" variant="danger" busy={busy} onPress={() => void run(() => groups.removeMember(groupId, m.user_id), 'Gagal mengeluarkan anggota', 'Anggota dikeluarkan dan kunci diganti')} /> : null}
-        <Button label="Laporkan" variant="plain" onPress={() => setReportTarget(reportTarget === m.user_id ? '' : m.user_id)} />
+        {isOwner ? <Button label={m.role === 'admin' ? 'Cabut admin' : 'Jadikan admin'} variant="plain" busy={busy} onPress={() => void run(() => groups.setRole(groupId, m.user_id, role), 'Gagal mengubah peran', 'Peran diubah')} /> : null}
+        {isOwner ? <Button label="Pindah pemilik" variant="plain" busy={busy} onPress={() => void run(() => groups.setRole(groupId, m.user_id, 'owner'), 'Gagal memindahkan pemilik', 'Kepemilikan dipindahkan')} /> : null}
+        {isAdmin && (isOwner || m.role === 'member') ? <Button label="Keluarkan" variant="danger" busy={busy} onPress={() => void run(() => groups.removeMember(groupId, m.user_id), 'Gagal mengeluarkan anggota', 'Anggota dikeluarkan dan kunci diganti')} /> : null}
       </View>
     );
   };
@@ -287,7 +378,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   };
 
   return (
-    <KeyboardAvoidingView style={[ui.screen, styles.screen]} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+    <KeyboardAvoidingView style={[ui.screen, styles.screen]} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
       <View style={[ui.row, { justifyContent: 'space-between' }]}>
         <View style={[ui.row, styles.grow]}>
           <Pressable accessibilityRole="button" accessibilityLabel="Kembali" onPress={onBack}>
@@ -351,9 +442,21 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
             }
             renderItem={({ item }) => (
               <View style={styles.member}>
-                <Text style={{ color: colors.text }}>
-                  {item.display_name || `@${item.username}`} <Text style={ui.muted}>@{item.username} · {item.role}</Text>
-                </Text>
+                <View style={[ui.row, styles.memberLine]}>
+                  <Text style={[{ color: colors.text }, styles.memberName]}>
+                    {item.display_name || `@${item.username}`} <Text style={ui.muted}>@{item.username} · {item.role}</Text>
+                  </Text>
+                  {item.user_id !== account.me?.id ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Laporkan ${item.display_name || item.username}`}
+                      onPress={() => setReportTarget(reportTarget === item.user_id ? '' : item.user_id)}
+                      hitSlop={8}
+                      style={[styles.reportIcon, reportTarget === item.user_id ? styles.reportIconOn : null]}>
+                      <Text style={[styles.reportMark, reportTarget === item.user_id ? { color: colors.accent } : null]}>!</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
                 {memberActions(item)}
                 {reportTarget === item.user_id ? (
                   <View style={[ui.row, styles.wrap]}>
@@ -403,7 +506,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
         style={styles.grow}
         data={lines}
         keyExtractor={l => l.key}
-        extraData={flashKey}
+        extraData={`${flashKey}|${JSON.stringify(downloads)}`}
         maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
         onScroll={e => {
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
@@ -437,7 +540,16 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
                     <Text style={ui.muted} numberOfLines={2}>{quote.snippet}</Text>
                   </View>
                 ) : null}
-                {item.deleted ? <Text style={ui.muted}>Pesan dihapus</Text> : item.text === null ? <Text style={ui.muted}>Pesan tidak dapat dibuka</Text> : <Text style={{ color: colors.text }}>{item.text}</Text>}
+                {item.deleted ? <Text style={ui.muted}>Pesan dihapus</Text> : item.file ? (
+                  <FileCard
+                    file={item.file}
+                    progress={item.progress || downloads[item.key]?.progress}
+                    fraction={downloads[item.key]?.fraction}
+                    saved={Boolean(downloads[item.key]?.savedUri)}
+                    pending={item.pending}
+                    onPress={() => void openOrDownload(item)}
+                  />
+                ) : item.text === null ? <Text style={ui.muted}>Pesan tidak dapat dibuka</Text> : <Text style={{ color: colors.text }}>{item.text}</Text>}
                 <Text style={[styles.time, item.failed ? { color: colors.danger } : null]}>
                   {snap.pinKeys.includes(item.key) ? '📌 ' : ''}
                   {statusText(item)}
@@ -460,6 +572,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
         </View>
       ) : null}
       <View style={ui.row}>
+        <Button label="📎" variant="plain" onPress={() => void attachFiles()} />
         <TextInput
           style={[ui.input, styles.grow]}
           value={draft}
@@ -486,6 +599,11 @@ const styles = themed(() => ({
   title: { fontSize: 20, fontWeight: '700', color: colors.text, letterSpacing: -0.4 },
   strong: { color: colors.text, fontWeight: '600' },
   member: { gap: 6, paddingVertical: 6 },
+  memberLine: { alignItems: 'center', gap: 8 },
+  memberName: { flex: 1 },
+  reportIcon: { width: 26, height: 26, borderRadius: 13, borderWidth: 1.5, borderColor: colors.muted, alignItems: 'center', justifyContent: 'center' },
+  reportIconOn: { borderColor: colors.accent },
+  reportMark: { color: colors.muted, fontSize: 15, fontWeight: '700', lineHeight: 18 },
   hit: { paddingVertical: 6, gap: 2 },
   mark: { backgroundColor: `${colors.accent}44`, color: colors.text },
   older: { alignSelf: 'center', paddingVertical: 10 },

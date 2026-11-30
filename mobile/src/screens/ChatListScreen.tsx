@@ -12,7 +12,7 @@ import {
 } from '../../../web/shared/chat-core';
 import { loadLocalConversations, saveLocalConversations } from '../lib/chatStorage';
 import type { GroupSummary } from '../../../web/shared/group-core';
-import { account, groups, inbox, listConversations, rpc } from '../lib/core';
+import { account, groups, inbox, listConversations, readSetting, rpc, writeSetting } from '../lib/core';
 import { getPreview, previewFromEvent, refreshPreviews } from '../lib/previews';
 import { requestNearbyPermissions } from '../lib/nearby';
 import {
@@ -42,8 +42,10 @@ interface Props {
   onSignedOut: () => void;
 }
 
+const groupListKey = () => `groups.list.${account.me?.id ?? ''}`;
+
 export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, onSignedOut }: Props) => {
-  const [groupItems, setGroupItems] = useState<Array<{ group: GroupSummary; name: string }>>([]);
+  const [groupItems, setGroupItems] = useState<Array<{ group: GroupSummary; name: string; preview: string }>>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [query, setQuery] = useState('');
   const [found, setFound] = useState<FoundUser | null>(null);
@@ -165,10 +167,30 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, 
   const loadGroups = useCallback(async () => {
     try {
       const rows = await groups.listGroups();
-      setGroupItems(await Promise.all(rows.map(async group => ({ group, name: (await groups.groupName(group)) ?? 'Grup (kunci tidak tersedia)' }))));
+      const items = await Promise.all(rows.map(async group => ({
+        group,
+        name: (await groups.groupName(group)) ?? 'Grup (kunci tidak tersedia)',
+        preview: await groups.lastPreview(group),
+      })));
+      setGroupItems(items);
+      // disimpan di secure storage supaya daftar grup tampil seketika dan tetap ada tanpa jaringan
+      void writeSetting(groupListKey(), JSON.stringify(items));
     } catch {
       // diabaikan
     }
+  }, []);
+
+  // daftar grup terakhir dari penyimpanan perangkat tampil dulu; jaringan menyusul
+  useEffect(() => {
+    void readSetting(groupListKey()).then(raw => {
+      if (!raw) return;
+      try {
+        const cached = JSON.parse(raw) as Array<{ group: GroupSummary; name: string; preview: string }>;
+        setGroupItems(current => (current.length ? current : cached));
+      } catch {
+        // cache rusak: diabaikan, daftar dimuat dari server
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -355,7 +377,7 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, 
         ListHeaderComponent={
           groupItems.length ? (
             <View>
-              {groupItems.map(({ group, name }) => (
+              {groupItems.map(({ group, name, preview }) => (
                 <Pressable
                   key={group.id}
                   onPress={() => onOpenGroup(group.id)}
@@ -370,7 +392,7 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, 
                       <Text style={[styles.time, group.unread > 0 ? styles.timeFresh : null]}>{formatTime(group.last_message_at)}</Text>
                     </View>
                     <View style={styles.line}>
-                      <Text numberOfLines={1} style={[ui.muted, { flex: 1, fontSize: 14 }]}>Grup · {group.member_count} anggota</Text>
+                      <Text numberOfLines={1} style={[ui.muted, { flex: 1, fontSize: 14 }]}>{preview || `Grup · ${group.member_count} anggota`}</Text>
                       {group.unread > 0 ? <Text style={styles.badge}>{group.unread}</Text> : null}
                     </View>
                   </View>

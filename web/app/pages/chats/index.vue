@@ -47,13 +47,17 @@ const loadMore = async () => {
   }
 }
 
-const groupItems = ref<Array<{ group: GroupSummary; name: string }>>([])
+const groupItems = ref<Array<{ group: GroupSummary; name: string; preview: string }>>([])
 
 const loadGroups = async () => {
   try {
     const rows = await groups.listGroups()
     groupItems.value = await Promise.all(
-      rows.map(async (group) => ({ group, name: (await groups.groupName(group)) ?? 'Grup (kunci tidak tersedia)' })),
+      rows.map(async (group) => ({
+        group,
+        name: (await groups.groupName(group)) ?? 'Grup (kunci tidak tersedia)',
+        preview: await groups.lastPreview(group),
+      })),
     )
   } catch {
     // grup bersifat tambahan: daftar chat 1-ke-1 tetap tampil bila grup gagal dimuat
@@ -153,7 +157,7 @@ onMounted(reloadAll)
               <span class="time" :class="{ fresh: item.group.unread > 0 }">{{ formatTime(item.group.last_message_at) }}</span>
             </div>
             <div class="line">
-              <p class="sub">Grup · {{ item.group.member_count }} anggota</p>
+              <p class="sub">{{ item.preview || `Grup · ${item.group.member_count} anggota` }}</p>
               <span v-if="item.group.unread > 0" class="badge">{{ item.group.unread }}</span>
             </div>
           </div>

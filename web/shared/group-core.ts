@@ -7,6 +7,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
 import { MAX_TEXT_LENGTH, fromBase64, randomId, toBase64, toBase64Url, type SecretKeyring } from './crypto'
 import type { Me, Rpc } from './account-core'
+import { parseFileBody, type FileMessageBody } from './file-core'
 import {
   decryptGroupMessage,
   decryptGroupName,
@@ -56,7 +57,7 @@ export interface GroupMessage {
   sender_id: string | null
   seq: number
   client_msg_id: string
-  kind: 'text'
+  kind: 'text' | 'file'
   ciphertext: string | null
   nonce: string | null
   sender_key_version: number
@@ -104,10 +105,21 @@ interface EnvelopePayload extends GroupEnvelope {
   recipient_key_version: number
 }
 
+/**
+ * Tempat group key yang sudah terverifikasi disimpan di perangkat ini (terenkripsi oleh pemanggil: secure storage di HP,
+ * IndexedDB ber-wrap key di web), supaya pesan yang sudah pernah dimuat bisa dibaca lagi tanpa jaringan.
+ * OWASP ASVS V6.4.1 (kunci disimpan terlindungi), V8.3.4.
+ */
+export interface GroupKeyCache {
+  get: (conversationId: string, keyEpoch: number) => Promise<Uint8Array | null>
+  set: (conversationId: string, keyEpoch: number, key: Uint8Array) => Promise<void>
+}
+
 export interface GroupDeps {
   rpc: Rpc
   getKeyring: () => SecretKeyring | null
   getMe: () => Me | null
+  keyCache?: GroupKeyCache
 }
 
 export interface InviteTicket {
@@ -125,9 +137,11 @@ export const createGroups = (deps: GroupDeps) => {
   const publicKeys = new Map<string, PublicKeyRow[]>()
   /** conversationId -> (epoch -> group key) */
   const groupKeys = new Map<string, Map<number, Uint8Array>>()
+  const previews = new Map<string, string>()
 
   const resetGroups = () => {
     publicKeys.clear()
+    previews.clear()
     for (const epochs of groupKeys.values()) for (const key of epochs.values()) key.fill(0)
     groupKeys.clear()
   }
@@ -209,10 +223,21 @@ export const createGroups = (deps: GroupDeps) => {
     }
     if (cached) for (const key of cached.values()) key.fill(0)
     groupKeys.set(conversationId, opened)
+    for (const [epoch, key] of opened) void deps.keyCache?.set(conversationId, epoch, key).catch(() => undefined)
     return opened
   }
 
+  /** Memori dulu, lalu penyimpanan perangkat (tanpa jaringan), baru amplop dari server. */
   const keyFor = async (conversationId: string, epoch: number): Promise<Uint8Array> => {
+    const inMemory = groupKeys.get(conversationId)?.get(epoch)
+    if (inMemory) return inMemory
+    const stored = await deps.keyCache?.get(conversationId, epoch).catch(() => null)
+    if (stored) {
+      const epochs = groupKeys.get(conversationId) ?? new Map<number, Uint8Array>()
+      epochs.set(epoch, stored)
+      groupKeys.set(conversationId, epochs)
+      return stored
+    }
     const key = (await loadKeys(conversationId)).get(epoch) ?? (await loadKeys(conversationId, true)).get(epoch)
     if (!key) throw fail('Kunci grup untuk epoch ini tidak tersedia')
     return key
@@ -277,12 +302,11 @@ export const createGroups = (deps: GroupDeps) => {
     return res?.ok ? { ok: true, conversation_id: res.conversation_id ?? conversationId } : rejected(res)
   }
 
-  /** Parameter siap kirim ke RPC seru24_send_group_message (teks saja). */
-  const encryptText = async (conversationId: string, keyEpoch: number, text: string, clientMsgId = randomId()) => {
-    if (text.length > MAX_TEXT_LENGTH) throw fail(`Maksimal ${MAX_TEXT_LENGTH} karakter`)
+  /** Parameter siap kirim ke RPC seru24_send_group_message. */
+  const sealMessage = async (conversationId: string, keyEpoch: number, kind: 'text' | 'file', body: { t: string } | { f: FileMessageBody }, clientMsgId: string) => {
     const { me, version } = self()
     const groupKey = await keyFor(conversationId, keyEpoch)
-    const sealed = encryptGroupMessage(groupKey, { t: text }, { conversationId, senderId: me.id, clientMsgId, kind: 'text' }, keyEpoch)
+    const sealed = encryptGroupMessage(groupKey, body, { conversationId, senderId: me.id, clientMsgId, kind }, keyEpoch)
     return {
       p_conversation_id: conversationId,
       p_client_msg_id: clientMsgId,
@@ -293,22 +317,43 @@ export const createGroups = (deps: GroupDeps) => {
     }
   }
 
-  /** Teks pesan grup; null = dihapus, kedaluwarsa, atau gagal dibuka (kunci salah / data diubah). */
-  const decryptText = async (message: GroupMessage): Promise<string | null> => {
+  const encryptText = async (conversationId: string, keyEpoch: number, text: string, clientMsgId = randomId()) => {
+    if (text.length > MAX_TEXT_LENGTH) throw fail(`Maksimal ${MAX_TEXT_LENGTH} karakter`)
+    return sealMessage(conversationId, keyEpoch, 'text', { t: text }, clientMsgId)
+  }
+
+  /** Pesan berisi file yang sudah diunggah: kunci file ikut di dalam ciphertext grup, id lampiran dikirim terpisah. */
+  const encryptFile = async (conversationId: string, keyEpoch: number, file: FileMessageBody, clientMsgId = randomId()) => ({
+    ...(await sealMessage(conversationId, keyEpoch, 'file', { f: file }, clientMsgId)),
+    p_kind: 'file',
+    p_attachment_id: file.id,
+  })
+
+  /** Isi pesan yang sudah dibuka; null = dihapus, kedaluwarsa, atau gagal dibuka (kunci salah / data diubah). */
+  const openBody = async (message: GroupMessage): Promise<{ t?: unknown; f?: unknown } | null> => {
     if (message.deleted_at || !message.ciphertext || !message.nonce) return null
     try {
       const groupKey = await keyFor(message.conversation_id, message.key_epoch)
-      const body = decryptGroupMessage<{ t?: unknown }>(
+      return decryptGroupMessage<{ t?: unknown; f?: unknown }>(
         groupKey,
         { ciphertext: message.ciphertext, nonce: message.nonce },
-        { conversationId: message.conversation_id, senderId: message.sender_id ?? '', clientMsgId: message.client_msg_id, kind: 'text' },
+        { conversationId: message.conversation_id, senderId: message.sender_id ?? '', clientMsgId: message.client_msg_id, kind: message.kind },
         message.key_epoch,
       )
-      return typeof body.t === 'string' ? body.t.slice(0, MAX_TEXT_LENGTH) : null
     } catch {
       return null
     }
   }
+
+  /** Teks pesan grup; null = bukan pesan teks, dihapus, kedaluwarsa, atau gagal dibuka. */
+  const decryptText = async (message: GroupMessage): Promise<string | null> => {
+    const body = message.kind === 'text' ? await openBody(message) : null
+    return typeof body?.t === 'string' ? body.t.slice(0, MAX_TEXT_LENGTH) : null
+  }
+
+  /** File pada pesan kind 'file'; null bila bukan file atau gagal dibuka. */
+  const decryptFile = async (message: GroupMessage): Promise<FileMessageBody | null> =>
+    message.kind === 'file' ? parseFileBody((await openBody(message))?.f) : null
 
   const fetchMessages = (conversationId: string, opts: { afterSeq?: number; beforeSeq?: number; limit?: number } = {}) =>
     deps.rpc<GroupMessage[]>('seru24_get_group_messages', {
@@ -317,6 +362,34 @@ export const createGroups = (deps: GroupDeps) => {
       p_before_seq: opts.beforeSeq ?? null,
       p_limit: opts.limit ?? 50,
     })
+
+  /**
+   * Cuplikan pesan terakhir untuk daftar chat ("Anda: ..." / "Nama: ..."); kosong bila belum ada pesan atau
+   * tidak bisa dibuka (dihapus / kunci belum ada). Dibuka sekali per pesan terakhir (id + waktu).
+   */
+  const lastPreview = async (group: GroupSummary): Promise<string> => {
+    if (!group.last_message_at) return ''
+    const cacheKey = `${group.id}:${group.last_message_at}`
+    const cached = previews.get(cacheKey)
+    if (cached !== undefined) return cached
+    try {
+      const [latest] = await fetchMessages(group.id, { limit: 1 })
+      const file = latest?.kind === 'file' ? await decryptFile(latest) : null
+      const text = file ? `📎 ${file.name}` : latest ? await decryptText(latest) : null
+      if (!latest || !text) return ''
+      let who = ''
+      if (latest.sender_id && latest.sender_id === deps.getMe()?.id) who = 'Anda: '
+      else if (latest.sender_id) {
+        const member = (await getMembers(group.id)).find((m) => m.user_id === latest.sender_id)
+        who = member ? `${member.display_name || member.username}: ` : ''
+      }
+      const line = `${who}${text.replace(/\s+/g, ' ')}`
+      previews.set(cacheKey, line)
+      return line
+    } catch {
+      return ''
+    }
+  }
 
   /** Group key epoch aktif yang sudah terverifikasi key_check; admin yang mengundang wajib melewati ini. */
   const activeKey = async (group: GroupSummary) => keyFor(group.id, group.key_epoch)
@@ -456,10 +529,13 @@ export const createGroups = (deps: GroupDeps) => {
     getGroup: summary,
     listGroups,
     getMembers,
+    lastPreview,
     groupName,
     createGroup,
     encryptText,
+    encryptFile,
     decryptText,
+    decryptFile,
     fetchMessages,
     addMember,
     removeMember,
