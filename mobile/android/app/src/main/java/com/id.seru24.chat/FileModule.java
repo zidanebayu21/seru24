@@ -226,6 +226,22 @@ public class FileModule extends ReactContextBaseJavaModule {
         });
     }
 
+    /**
+     * Hapus file sementara hasil downloadToCache (mis. pratinjau gambar) supaya hasil dekripsi tidak tertinggal di cache.
+     * Hanya file di dalam folder cache "voice" yang boleh dihapus (path dikanonikalkan: cegah path traversal,
+     * OWASP ASVS V12.3.1). Hasil: true bila terhapus.
+     */
+    @ReactMethod
+    public void deleteCached(String path, Promise promise) {
+        try {
+            File dir = new File(getReactApplicationContext().getCacheDir(), "voice").getCanonicalFile();
+            File target = new File(path).getCanonicalFile();
+            promise.resolve(target.getPath().startsWith(dir.getPath() + File.separator) && target.delete());
+        } catch (Exception e) {
+            promise.resolve(false);
+        }
+    }
+
     /** Lokasi file yang sudah pernah diunduh untuk lampiran ini; null bila belum ada atau sudah dihapus pengguna. */
     @ReactMethod
     public void savedFile(String id, Promise promise) {

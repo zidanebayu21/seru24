@@ -2,7 +2,8 @@
 // Chat grup E2EE. Logika pesan (cache, pesan lama, balas, hapus, pin) ada di shared/group-chat-core.ts;
 // group key dibuka di perangkat ini (shared/group-core.ts) dan selalu dicek dengan key_check.
 import { MAX_TEXT_LENGTH } from '#shared/crypto'
-import { createTransferMeter, splitByFileLimit } from '#shared/file-core'
+import { createTransferMeter, formatClockSeconds, isPreviewableImage, isVoiceFile, splitByFileLimit } from '#shared/file-core'
+import { SCHEDULE_ERRORS, formatScheduleTime, scheduledFailureText, validateScheduleTime } from '#shared/schedule-core'
 import { CHAT_PREFETCH_OFFSET, bubbleStatus, formatClock, formatDayLabel, formatTime, isSameDay, replySnippet } from '#shared/chat-core'
 import { searchMessages } from '#shared/search-core'
 import { EMPTY_GROUP_PRESENCE, createGroupPresence, groupPresenceLabel, type GroupPresence } from '#shared/group-presence-core'
@@ -21,7 +22,7 @@ const presenceState = ref<GroupPresence>(EMPTY_GROUP_PRESENCE)
 let presence: ReturnType<typeof createGroupPresence> | null = null
 let closed = false
 const requests = ref<Array<{ user_id: string; username: string; display_name: string }>>([])
-const snap = shallowRef<GroupChatSnapshot>({ lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, readSeq: 0 })
+const snap = shallowRef<GroupChatSnapshot>({ lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, scheduled: [], readSeq: 0 })
 const draft = ref('')
 keepDraft(id, draft)
 const replyingTo = ref<GroupLine | null>(null)
@@ -216,6 +217,68 @@ const send = async () => {
   await scrollToBottom()
 }
 
+// ---- pesan suara: web merekam dan memutar ----
+const voicePlayer = useVoicePlayer((message) => { error.value = message })
+const recorder = useVoiceRecorder((file) => sendPickedFiles([file], '🎤 Pesan suara'), (message) => { error.value = message })
+const canRecord = computed(() => canRecordVoice() && online.value && Boolean(group.value))
+
+// ---- seret-lepas file ----
+const { dragging } = useFileDrop({
+  canSend: () => !recorder.recording.value && online.value && Boolean(group.value),
+  onFiles: (files) => sendPickedFiles(files),
+  onBlocked: () => { error.value = 'File tidak bisa dikirim sekarang (offline atau sedang merekam)' },
+})
+
+// ---- pesan terjadwal ----
+const scheduleOpen = ref(false)
+const scheduleBusy = ref(false)
+const scheduleError = ref('')
+
+const openSchedule = () => {
+  if (!draft.value.trim() || scheduleBusy.value || !group.value) return
+  scheduleError.value = ''
+  scheduleOpen.value = true
+}
+
+const confirmSchedule = async (at: Date) => {
+  if (scheduleBusy.value) return
+  const problem = validateScheduleTime(at, new Date())
+  if (problem) {
+    scheduleError.value = SCHEDULE_ERRORS[problem] ?? ''
+    return
+  }
+  scheduleBusy.value = true
+  scheduleError.value = ''
+  try {
+    const result = await chat.schedule(draft.value, at, replyingTo.value?.id ?? null)
+    if (!result.ok) {
+      scheduleError.value = SCHEDULE_ERRORS[result.code ?? ''] ?? 'Gagal menjadwalkan pesan'
+      return
+    }
+    draft.value = ''
+    replyingTo.value = null
+    scheduleOpen.value = false
+    info.value = 'Pesan dijadwalkan'
+  } catch (e) {
+    scheduleError.value = e instanceof Error && e.message ? e.message : 'Gagal menjadwalkan pesan'
+  } finally {
+    scheduleBusy.value = false
+  }
+}
+
+const cancelScheduled = async (scheduleId: string) => {
+  if (window.confirm('Batalkan pesan terjadwal ini?')) await chat.cancelScheduled(scheduleId)
+}
+
+// jadwal yang baru terkirim lewat server: daftar disegarkan berkala selama halaman terlihat
+let scheduledTimer: ReturnType<typeof setInterval> | null = null
+onMounted(() => {
+  scheduledTimer = setInterval(() => {
+    if (snap.value.scheduled.length && document.visibilityState === 'visible') void chat.refreshScheduled()
+  }, 30_000)
+})
+onBeforeUnmount(() => { if (scheduledTimer) clearInterval(scheduledTimer) })
+
 const presenceLine = computed(() => groupPresenceLabel(presenceState.value, memberName))
 watch(draft, (text) => { if (text) presence?.notifyTyping() })
 
@@ -237,7 +300,7 @@ const syncOnline = () => { online.value = navigator.onLine }
 const downloads = ref<Record<string, { progress: string; fraction?: number }>>({})
 
 /** Dokumen dikirim satu per satu: enkripsi + unggah per potongan, lalu pesan berisi kunci file (terenkripsi grup). */
-const sendPickedFiles = async (files: File[]) => {
+const sendPickedFiles = async (files: File[], label?: string) => {
   if (!group.value || files.length === 0) return
   error.value = ''
   const { allowed, message } = splitByFileLimit(files)
@@ -249,7 +312,7 @@ const sendPickedFiles = async (files: File[]) => {
     const sending = chat.sendFile(file.name, (onProgress) => {
       onProgress('Mengenkripsi…')
       return uploadFile(id, file, (done, total) => onProgress(meter(done, total).label))
-    }, replyTo)
+    }, replyTo, label)
     await scrollToBottom()
     await sending
   }
@@ -529,12 +592,53 @@ const report = async () => {
       <template v-for="(l, i) in lines" :key="l.key">
         <div v-if="dayLabelAt(i)" class="day"><span>{{ dayLabelAt(i) }}</span></div>
         <div class="bubble" :data-key="l.key" :class="{ mine: l.mine, revised: l.revised, failed: l.failed, tight: isTight(i), flash: flashKey === l.key }">
-          <span v-if="showSender(i)" class="sender">{{ l.sender }}</span>
+          <div v-if="showSender(i) || (l.id && !l.pending && !l.deleted)" class="head row">
+            <span class="sender grow">{{ showSender(i) ? l.sender : '' }}</span>
+            <div class="actions row">
+              <button
+                v-if="l.id && !l.pending && !l.deleted"
+                type="button"
+                class="icon-pin"
+                :class="{ on: snap.pinKeys.includes(l.key) }"
+                :aria-pressed="snap.pinKeys.includes(l.key)"
+                :disabled="!snap.pinKeys.includes(l.key) && snap.pinFull"
+                :aria-label="snap.pinKeys.includes(l.key) ? 'Lepas pin' : 'Sematkan pesan'"
+                :title="snap.pinKeys.includes(l.key) ? 'Lepas pin' : snap.pinFull ? `Maksimal ${MAX_PINS} pin, lepas satu dulu` : 'Sematkan'"
+                @click="chat.togglePin(l.key)"
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M9 3h6l-1 6 3 3v2h-4v6l-1 1-1-1v-6H7v-2l3-3z" /></svg>
+              </button>
+              <button v-if="l.id && !l.pending && !l.deleted" type="button" class="icon-reply" aria-label="Balas pesan" title="Balas" @click="startReply(l)">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8L5 13l5 5" /><path d="M5 13h9a5 5 0 0 1 5 5" /></svg>
+              </button>
+              <button v-if="l.mine && l.id && !l.deleted" type="button" class="icon-del" aria-label="Hapus pesan" title="Hapus pesan" @click="confirmRemove(l)">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /></svg>
+              </button>
+            </div>
+          </div>
           <div v-if="l.replyTo && !l.deleted" class="quote">
             <strong v-if="chat.quote(l).who">{{ chat.quote(l).who }}</strong>
             <span>{{ chat.quote(l).snippet }}</span>
           </div>
           <p v-if="l.deleted" class="muted"><em>Pesan dihapus</em></p>
+          <VoiceBubble
+            v-else-if="l.file && isVoiceFile(l.file)"
+            :playing="voicePlayer.stateOf(l.key).state === 'playing'"
+            :progress="voicePlayer.progress(l.key, l.file)"
+            :label="voicePlayer.label(l.key, l.file)"
+            :disabled="l.pending"
+            @toggle="voicePlayer.toggle(l.key, l.file)"
+          />
+          <template v-else-if="l.file && isPreviewableImage(l.file)">
+            <ImagePreview :file="l.file" />
+            <FileCard
+              :file="l.file"
+              :progress="l.progress || downloads[l.key]?.progress"
+              :fraction="downloads[l.key]?.fraction"
+              :pending="l.pending"
+              @download="download(l)"
+            />
+          </template>
           <FileCard
             v-else-if="l.file"
             :file="l.file"
@@ -548,25 +652,6 @@ const report = async () => {
           <div class="foot row">
             <span class="muted">{{ status(l).text }}</span>
             <span v-if="status(l).ticks" class="ticks" :class="{ read: status(l).read }" :aria-label="status(l).read ? 'Dibaca semua' : 'Terkirim'">{{ status(l).ticks }}</span>
-            <button
-              v-if="l.id && !l.pending && !l.deleted"
-              type="button"
-              class="icon-pin"
-              :class="{ on: snap.pinKeys.includes(l.key) }"
-              :aria-pressed="snap.pinKeys.includes(l.key)"
-              :disabled="!snap.pinKeys.includes(l.key) && snap.pinFull"
-              :aria-label="snap.pinKeys.includes(l.key) ? 'Lepas pin' : 'Sematkan pesan'"
-              :title="snap.pinKeys.includes(l.key) ? 'Lepas pin' : snap.pinFull ? `Maksimal ${MAX_PINS} pin, lepas satu dulu` : 'Sematkan'"
-              @click="chat.togglePin(l.key)"
-            >
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M9 3h6l-1 6 3 3v2h-4v6l-1 1-1-1v-6H7v-2l3-3z" /></svg>
-            </button>
-            <button v-if="l.id && !l.pending && !l.deleted" type="button" class="icon-reply" aria-label="Balas pesan" title="Balas" @click="startReply(l)">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8L5 13l5 5" /><path d="M5 13h9a5 5 0 0 1 5 5" /></svg>
-            </button>
-            <button v-if="l.mine && l.id && !l.deleted" type="button" class="icon-del" aria-label="Hapus pesan" title="Hapus pesan" @click="confirmRemove(l)">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /></svg>
-            </button>
           </div>
         </div>
       </template>
@@ -582,7 +667,25 @@ const report = async () => {
       </div>
       <button type="button" class="icon-del" aria-label="Batal membalas" title="Batal" @click="replyingTo = null">&times;</button>
     </div>
-    <form class="composer row" @submit.prevent="send">
+    <ul v-if="snap.scheduled.length" class="scheduled" aria-label="Pesan terjadwal">
+      <li v-for="item in snap.scheduled" :key="item.row.id" :class="{ failed: item.row.status === 'failed' }">
+        <span class="when">{{ item.row.status === 'failed' ? 'Gagal' : formatScheduleTime(item.row.send_at, new Date()) }}</span>
+        <span class="what">{{ item.row.status === 'failed' ? scheduledFailureText(item.row) : (item.text ?? 'Pesan terjadwal') }}</span>
+        <button type="button" class="icon-del" :aria-label="item.row.status === 'failed' ? 'Hapus dari daftar' : 'Batalkan pesan terjadwal'" title="Batalkan" @click="cancelScheduled(item.row.id)">&times;</button>
+      </li>
+    </ul>
+    <div v-if="recorder.recording.value" class="composer row recording" role="group" aria-label="Merekam pesan suara">
+      <button type="button" class="attach" aria-label="Batalkan rekaman" title="Batalkan" @click="recorder.cancel">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /></svg>
+      </button>
+      <span class="rec-dot" aria-hidden="true" />
+      <span class="rec-time" aria-live="off">{{ formatClockSeconds(recorder.seconds.value) }}</span>
+      <span class="rec-hint muted">Merekam…</span>
+      <button type="button" class="primary send" aria-label="Kirim pesan suara" @click="recorder.finish">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="M13 6l6 6-6 6" /></svg>
+      </button>
+    </div>
+    <form v-else class="composer row" @submit.prevent="send">
       <label for="group-file-input" class="sr-only">Lampirkan file</label>
       <input id="group-file-input" ref="fileInput" type="file" multiple hidden @change="onFilesPicked">
       <button type="button" class="attach" aria-label="Kirim dokumen" :title="online ? 'Kirim dokumen (maks 50 MB per file)' : 'Butuh koneksi untuk mengirim dokumen'" :disabled="!online" @click="fileInput?.click()">
@@ -596,11 +699,27 @@ const report = async () => {
         :maxlength="MAX_TEXT_LENGTH"
         placeholder="Tulis pesan"
         @keydown.enter.exact.prevent="send"
+        @keydown.alt.enter.prevent="openSchedule"
       />
-      <button class="primary send" type="submit" aria-label="Kirim pesan" :disabled="!draft.trim()">
+      <button v-if="draft.trim()" type="button" class="attach" aria-label="Jadwalkan pesan" title="Jadwalkan pesan (Alt+Enter)" :disabled="scheduleBusy" @click="openSchedule">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+      </button>
+      <button
+        v-if="!draft.trim() && canRecord"
+        type="button"
+        class="primary send"
+        aria-label="Rekam pesan suara"
+        title="Rekam pesan suara"
+        @click="recorder.start"
+      >
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0" /><path d="M12 18v3" /></svg>
+      </button>
+      <button v-else class="primary send" type="submit" aria-label="Kirim pesan" :disabled="!draft.trim()">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="M13 6l6 6-6 6" /></svg>
       </button>
     </form>
+    <ScheduleDialog :open="scheduleOpen" :busy="scheduleBusy" :error="scheduleError" @close="scheduleOpen = false" @pick="confirmSchedule" @invalid="(message) => { scheduleError = message }" />
+    <DropOverlay v-if="dragging" :target="title" />
   </main>
 </template>
 
@@ -621,6 +740,16 @@ const report = async () => {
 .members { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
 .member { display: grid; gap: 6px; }
 .typing { color: var(--accent); font-style: italic; }
+.scheduled { list-style: none; margin: 0; padding: 6px 14px; display: grid; gap: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); font-size: 13px; }
+.scheduled li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.scheduled .when { flex: none; color: var(--accent); font-weight: 600; }
+.scheduled .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.scheduled .failed .when { color: var(--danger, #dc2626); }
+.recording { align-items: center; gap: 10px; }
+.rec-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--danger); animation: rec-pulse 1.2s ease-in-out infinite; }
+.rec-time { font-variant-numeric: tabular-nums; font-weight: 600; }
+.rec-hint { flex: 1; }
+@keyframes rec-pulse { 50% { opacity: 0.35; } }
 .attach { display: grid; place-items: center; flex: none; width: 40px; min-height: 40px; height: 40px; padding: 0; border-radius: 50%; border-color: transparent; background: transparent; color: var(--muted); }
 .attach:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
 .icon-report { background: none; border: 0; padding: 2px; color: var(--muted); cursor: pointer; line-height: 0; }
@@ -642,6 +771,8 @@ const report = async () => {
 .bubble.tight { margin-top: -3px; }
 .bubble.flash { outline: 2px solid var(--accent); }
 .sender { font-size: 12px; font-weight: 600; color: var(--accent); }
+.head { align-items: center; gap: 8px; min-height: 18px; }
+.actions { gap: 4px; flex: none; }
 .quote { display: grid; gap: 1px; padding: 4px 8px; border-left: 3px solid var(--accent); border-radius: 4px; background: color-mix(in srgb, var(--accent) 8%, transparent); font-size: 13px; }
 .text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .foot { justify-content: flex-end; gap: 6px; font-size: 11px; }

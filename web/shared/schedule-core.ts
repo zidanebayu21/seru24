@@ -42,6 +42,8 @@ export const SCHEDULE_ERRORS: Record<string, string> = {
   invalid_reply: 'Pesan yang dibalas tidak ditemukan.',
   too_many: `Maksimal ${MAX_PENDING_SCHEDULED} pesan terjadwal sekaligus.`,
   rate_limited: 'Terlalu cepat. Tunggu sebentar.',
+  stale_epoch: 'Kunci grup berubah. Jadwalkan ulang pesan ini.',
+  invalid_input: 'Pesan tidak valid.',
   not_ready: 'Pesan terjadwal belum tersedia. Coba lagi nanti.',
   internal: 'Terjadi kesalahan di server.',
 }
@@ -147,3 +149,58 @@ export const scheduledAsMessage = (row: ScheduledRow, conversationId: string, my
 
 export const scheduledFailureText = (row: Pick<ScheduledRow, 'error_code'>) =>
   SCHEDULE_ERRORS[row.error_code ?? ''] ?? 'Pesan terjadwal gagal dikirim.'
+
+/** Baris seru24_list_group_scheduled: pesan terjadwal grup (dienkripsi dengan group key epoch saat dijadwalkan). */
+export interface GroupScheduledRow {
+  id: string
+  client_msg_id: string
+  ciphertext: string
+  nonce: string
+  sender_key_version: number
+  key_epoch: number
+  send_at: string
+  status: 'pending' | 'failed'
+  error_code: string | null
+}
+
+/** Parameter seru24_schedule_group_message dari hasil enkripsi teks grup. */
+export const toGroupScheduleParams = (
+  sealed: {
+    p_conversation_id: string
+    p_client_msg_id: string
+    p_ciphertext: string
+    p_nonce: string
+    p_sender_key_version: number
+    p_key_epoch: number
+  },
+  sendAt: Date,
+  replyTo: string | null,
+) => ({
+  p_conversation_id: sealed.p_conversation_id,
+  p_client_msg_id: sealed.p_client_msg_id,
+  p_ciphertext: sealed.p_ciphertext,
+  p_nonce: sealed.p_nonce,
+  p_sender_key_version: sealed.p_sender_key_version,
+  p_key_epoch: sealed.p_key_epoch,
+  p_send_at: sendAt.toISOString(),
+  p_reply_to: replyTo,
+})
+
+/** Bentuk pesan grup dari baris terjadwal, agar bisa dibuka dengan fungsi dekripsi grup yang sama. */
+export const scheduledAsGroupMessage = (row: GroupScheduledRow, conversationId: string, myId: string) => ({
+  id: row.id,
+  conversation_id: conversationId,
+  sender_id: myId,
+  seq: 0,
+  client_msg_id: row.client_msg_id,
+  kind: 'text' as const,
+  ciphertext: row.ciphertext,
+  nonce: row.nonce,
+  sender_key_version: row.sender_key_version,
+  key_epoch: row.key_epoch,
+  reply_to: null,
+  created_at: row.send_at,
+  edited_at: null,
+  deleted_at: null,
+  expires_at: null,
+})

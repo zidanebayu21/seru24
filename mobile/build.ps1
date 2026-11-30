@@ -24,6 +24,11 @@ if (-not $Emulator) {
 node scripts/gen-env.js
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
+# Bundle JS selalu dibangun ulang: Gradle tidak melacak web/shared (di luar folder mobile), jadi tanpa ini perubahan
+# yang hanya ada di sana tidak ikut APK (bundle lama dianggap UP-TO-DATE).
+Remove-Item -Recurse -Force 'android/app/build/generated/assets/react' -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force 'android/app/build/intermediates/assets' -ErrorAction SilentlyContinue
+
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 $arch = if ($Emulator) { 'x86_64' } else { 'arm64-v8a' }
 Push-Location android

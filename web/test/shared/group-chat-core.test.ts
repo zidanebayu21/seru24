@@ -187,6 +187,57 @@ describe('createGroupChat', () => {
     expect(deleteRemoteFile).toHaveBeenCalledWith(FILE.id)
   })
 
+  it('jadwalkan: dienkripsi dengan epoch aktif, waktu dikirim ISO, daftar jadwal terbuka dan bisa dibatalkan', async () => {
+    const at = new Date('2026-12-01T08:00:00Z')
+    let listed: any[] = []
+    const { chat, deps, rpc } = setup([msg(1)])
+    rpc.mockImplementation(async (fn: string, args: any) => {
+      if (fn === 'seru24_schedule_group_message') {
+        listed = [{ id: 's1', client_msg_id: args.p_client_msg_id, ciphertext: args.p_ciphertext, nonce: 'n', sender_key_version: 1,
+                    key_epoch: args.p_key_epoch, send_at: args.p_send_at, status: 'pending', error_code: null }]
+        return { ok: true, id: 's1', send_at: args.p_send_at }
+      }
+      if (fn === 'seru24_list_group_scheduled') return listed
+      if (fn === 'seru24_cancel_scheduled') { listed = []; return args.p_id === 's1' }
+      return null
+    })
+    await chat.init()
+    const result = await chat.schedule('  nanti ya  ', at, 'id-1')
+
+    expect(result.ok).toBe(true)
+    const call = rpc.mock.calls.find(([fn]) => fn === 'seru24_schedule_group_message')![1]
+    expect(call).toMatchObject({ p_key_epoch: 1, p_send_at: at.toISOString(), p_reply_to: 'id-1', p_ciphertext: 'ct-nanti ya' })
+    expect((deps.groups.encryptText as any).mock.calls[0][2]).toBe('nanti ya')
+    expect(chat.snapshot().scheduled).toHaveLength(1)
+    expect(chat.snapshot().scheduled[0]).toMatchObject({ row: { id: 's1', key_epoch: 1 }, text: 'pesan nanti ya' })
+
+    expect(await chat.cancelScheduled('s1')).toBe(true)
+    expect(chat.snapshot().scheduled).toEqual([])
+  })
+
+  it('jadwalkan: stale_epoch memperbarui epoch lalu mencoba sekali lagi; teks kosong ditolak tanpa memanggil server', async () => {
+    const epochs: number[] = []
+    const { chat, deps, rpc } = setup([])
+    let epoch = 1
+    ;(deps as any).epoch = () => epoch
+    ;(deps.refreshEpoch as any).mockImplementation(async () => { epoch = 2; return 2 })
+    rpc.mockImplementation(async (fn: string, args: any) => {
+      if (fn === 'seru24_list_group_scheduled') return []
+      if (fn !== 'seru24_schedule_group_message') return null
+      epochs.push(args.p_key_epoch)
+      return args.p_key_epoch === 1 ? { ok: false, code: 'stale_epoch' } : { ok: true, id: 's2' }
+    })
+    const c2 = createGroupChat(deps)
+    await c2.init()
+    expect((await c2.schedule('x', new Date('2026-12-01T08:00:00Z'))).ok).toBe(true)
+    expect(epochs).toEqual([1, 2])
+
+    const before = rpc.mock.calls.length
+    expect(await c2.schedule('   ', new Date())).toEqual({ ok: false, code: 'invalid_input' })
+    expect(rpc.mock.calls.length).toBe(before)
+    void chat
+  })
+
   it('kirim: stale_epoch memperbarui epoch lalu mencoba sekali lagi', async () => {
     const calls: number[] = []
     const { chat, deps, rpc } = setup([], {})

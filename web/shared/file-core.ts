@@ -35,7 +35,17 @@ export const safeFileName = (name: string): string => {
   return (clean || 'dokumen').slice(0, MAX_FILE_NAME_LENGTH)
 }
 
-const VOICE_MIME = /^audio\/(webm|ogg|mp4|mpeg|wav|aac|x-m4a)$/
+/** Pratinjau gambar hanya untuk raster yang aman dirender; SVG sengaja tidak termasuk (bisa memuat skrip). */
+const IMAGE_MIME = /^image\/(png|jpe?g|gif|webp|bmp|avif)$/
+
+/** Gambar lebih besar dari ini tidak dimuat otomatis; pengguna tetap bisa mengunduhnya. */
+export const MAX_IMAGE_PREVIEW_BYTES = 8 * 1024 * 1024
+
+/** mime berasal dari pengirim sehingga tidak dipercaya mentah: hanya daftar putih raster dan batas ukuran yang dipratinjau. */
+export const isPreviewableImage = (file: { mime: string; size: number }): boolean =>
+  IMAGE_MIME.test(baseMime(file.mime)) && file.size > 0 && file.size <= MAX_IMAGE_PREVIEW_BYTES
+
+const VOICE_MIME = /^audio\/(webm|ogg|mp4|mpeg|wav|x-wav|wave|aac|x-m4a)$/
 
 /** Tipe dasar tanpa parameter (mis. "audio/webm;codecs=opus" -> "audio/webm"), huruf kecil. */
 export const baseMime = (mime: string): string => (mime.split(';')[0] ?? '').trim().toLowerCase()

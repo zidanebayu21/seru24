@@ -2,6 +2,7 @@ import { fromBase64, toBase64 } from '#shared/crypto'
 import {
   FILE_CHUNK_BYTES,
   baseMime,
+  isPreviewableImage,
   isVoiceFile,
   FILE_TAG_BYTES,
   MAX_FILE_BYTES,
@@ -122,6 +123,12 @@ export const downloadFile = async (file: FileMessageBody, onProgress?: Progress)
 /** Dekripsi pesan suara untuk diputar; URL blob harus di-revoke pemanggil setelah dipakai. */
 export const fetchAudioUrl = async (file: FileMessageBody, onProgress?: Progress): Promise<string> => {
   if (!isVoiceFile(file)) throw new Error('Bukan pesan suara')
+  return URL.createObjectURL(new Blob([await fetchDecrypted(file, onProgress)], { type: baseMime(file.mime) }))
+}
+
+/** Dekripsi gambar untuk pratinjau (hanya raster yang aman, lihat isPreviewableImage); URL blob di-revoke pemanggil. */
+export const fetchImageUrl = async (file: FileMessageBody, onProgress?: Progress): Promise<string> => {
+  if (!isPreviewableImage(file)) throw new Error('Bukan gambar yang bisa dipratinjau')
   return URL.createObjectURL(new Blob([await fetchDecrypted(file, onProgress)], { type: baseMime(file.mime) }))
 }
 

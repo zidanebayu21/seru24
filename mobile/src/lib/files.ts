@@ -26,6 +26,7 @@ interface NativeFilesModule {
     id: string, apiBase: string, token: string, key: string, iv: string, name: string, mime: string, size: number,
   ) => Promise<string>;
   downloadToCache: (id: string, apiBase: string, token: string, key: string, iv: string, size: number) => Promise<string>;
+  deleteCached: (path: string) => Promise<boolean>;
   openFile: (uri: string, mime: string) => Promise<void>;
   savedFile: (id: string) => Promise<string | null>;
   saveTextToDownloads: (name: string, text: string) => Promise<string>;
@@ -102,6 +103,9 @@ export const downloadToCache = async (file: FileMessageBody, onProgress?: Progre
     files.downloadToCache(file.id, API_BASE_URL, token, file.key, file.iv, file.size),
   );
 };
+
+/** Hapus file sementara hasil downloadToCache (pratinjau gambar); gagal tidak melempar. */
+export const deleteCachedFile = (path: string): Promise<boolean> => requireNative().deleteCached(path).catch(() => false);
 
 /** Unduh, dekripsi, dan simpan ke Download/seru24, lalu buka; hasilnya lokasi file lokal. */
 export const downloadFile = async (file: FileMessageBody, onProgress?: Progress): Promise<string> => {

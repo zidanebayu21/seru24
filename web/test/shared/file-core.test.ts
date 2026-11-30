@@ -91,6 +91,8 @@ describe('transfer meter dan batas file', () => {
 describe('pesan suara', () => {
   it('isVoiceFile hanya menerima audio dari daftar, mengabaikan parameter codecs dan huruf besar', () => {
     expect(isVoiceFile({ mime: 'audio/webm;codecs=opus' })).toBe(true)
+    expect(isVoiceFile({ mime: 'audio/x-wav' })).toBe(true) // mime bawaan pemilih file Android untuk .wav
+    expect(isVoiceFile({ mime: 'audio/x-evil' })).toBe(false)
     expect(isVoiceFile({ mime: 'Audio/MP4' })).toBe(true)
     expect(isVoiceFile({ mime: 'audio/x-unknown' })).toBe(false)
     expect(isVoiceFile({ mime: 'text/html' })).toBe(false)
@@ -107,5 +109,17 @@ describe('pesan suara', () => {
   it('formatClockSeconds menampilkan menit:detik', () => {
     expect(formatClockSeconds(7)).toBe('0:07')
     expect(formatClockSeconds(65.9)).toBe('1:05')
+  })
+})
+
+describe('isPreviewableImage', () => {
+  it('hanya raster yang aman dan tidak terlalu besar', async () => {
+    const { isPreviewableImage, MAX_IMAGE_PREVIEW_BYTES } = await import('../../shared/file-core')
+    expect(isPreviewableImage({ mime: 'image/png', size: 1000 })).toBe(true)
+    expect(isPreviewableImage({ mime: 'IMAGE/JPEG; charset=binary', size: 1000 })).toBe(true)
+    expect(isPreviewableImage({ mime: 'image/svg+xml', size: 1000 })).toBe(false)
+    expect(isPreviewableImage({ mime: 'text/html', size: 1000 })).toBe(false)
+    expect(isPreviewableImage({ mime: 'image/png', size: MAX_IMAGE_PREVIEW_BYTES + 1 })).toBe(false)
+    expect(isPreviewableImage({ mime: 'image/png', size: 0 })).toBe(false)
   })
 })

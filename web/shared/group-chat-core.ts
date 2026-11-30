@@ -17,7 +17,8 @@ import {
   sliceMessagesPage,
 } from './chat-core'
 import { randomId } from './crypto'
-import { safeFileName, type FileMessageBody } from './file-core'
+import { isVoiceFile, safeFileName, type FileMessageBody } from './file-core'
+import { scheduledAsGroupMessage, toGroupScheduleParams, type GroupScheduledRow, type ScheduleResult } from './schedule-core'
 import type { GroupMessage, GroupResult } from './group-core'
 import { MAX_PINS, addPin, canPin, parsePins, pinsNewestFirst, pinsStorageKey, prunePins, removePin } from './pin-core'
 
@@ -43,6 +44,12 @@ export interface GroupLine {
   progress: string
 }
 
+/** Pesan terjadwal milik saya di grup ini; text null = tidak bisa dibuka (mis. kunci epoch lama sudah tidak ada). */
+export interface GroupScheduledLine {
+  row: GroupScheduledRow
+  text: string | null
+}
+
 export interface GroupChatSnapshot {
   lines: GroupLine[]
   pins: GroupLine[]
@@ -52,6 +59,7 @@ export interface GroupChatSnapshot {
   loadingOlder: boolean
   /** true setelah cache dan server selesai dimuat. */
   ready: boolean
+  scheduled: GroupScheduledLine[]
   /** Pesan dengan seq sampai nilai ini sudah dibaca SEMUA anggota yang mengizinkan tanda baca (0 = belum ada). */
   readSeq: number
 }
@@ -65,6 +73,7 @@ export interface GroupChatStore {
 
 /** Parameter RPC seru24_send_group_message hasil enkripsi. */
 interface GroupSendParams extends Record<string, unknown> {
+  p_conversation_id: string
   p_client_msg_id: string
   p_ciphertext: string
   p_nonce: string
@@ -128,6 +137,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
   let serverExhausted = false
   let ready = false
   let readSeq = 0
+  let scheduled: GroupScheduledLine[] = []
   let pinsReady = false
   let labels = new Map<string, string>()
   const listeners = new Set<(snapshot: GroupChatSnapshot) => void>()
@@ -140,6 +150,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     hasOlder,
     loadingOlder,
     ready,
+    scheduled: [...scheduled],
     readSeq,
   })
   const emit = () => {
@@ -156,7 +167,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
   const pinStorageKey = () => `${deps.pinKeyPrefix ?? ''}${pinsStorageKey(deps.myId() ?? '', conversationId)}`
   const live = (m: GroupMessage) => !deletedIds.has(m.client_msg_id) && m.seq > clearedUpToSeq
 
-  const fileLabel = (file: FileMessageBody) => `📎 ${file.name}`
+  const fileLabel = (file: FileMessageBody) => (isVoiceFile(file) ? '🎤 Pesan suara' : `📎 ${file.name}`)
 
   const toLine = async (m: GroupMessage): Promise<GroupLine> => {
     const file = await deps.groups.decryptFile(m)
@@ -266,6 +277,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
       await rebuildPins()
       ready = true
       emit()
+      void refreshScheduled()
     }
   }
 
@@ -336,6 +348,44 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     if (event !== 'message_new' && event !== 'message_update') return
     await upsert(payload as unknown as GroupMessage)
     if (event === 'message_new' && payload.sender_id !== deps.myId()) markRead()
+    // pesan saya sendiri masuk: bisa jadi jadwal yang baru terkirim
+    if (event === 'message_new' && payload.sender_id === deps.myId() && scheduled.length > 0) await refreshScheduled()
+  }
+
+  /** Muat ulang daftar pesan terjadwal saya; gagal = daftar kosong (tidak mengganggu chat). */
+  const refreshScheduled = async () => {
+    try {
+      const rows = await deps.rpc<GroupScheduledRow[]>('seru24_list_group_scheduled', { p_conversation_id: conversationId })
+      const myId = deps.myId() ?? ''
+      scheduled = await Promise.all(
+        (rows ?? []).map(async (row) => ({ row, text: await deps.groups.decryptText(scheduledAsGroupMessage(row, conversationId, myId)) })),
+      )
+    } catch {
+      scheduled = []
+    }
+    emit()
+  }
+
+  /** Jadwalkan teks: dienkripsi dengan group key epoch aktif; epoch yang basi diperbarui lalu dicoba sekali lagi. */
+  const schedule = async (text: string, at: Date, replyTo: string | null = null): Promise<ScheduleResult> => {
+    const clean = text.trim()
+    if (!clean) return { ok: false, code: 'invalid_input' }
+    const attempt = async () =>
+      deps.rpc<ScheduleResult>('seru24_schedule_group_message', toGroupScheduleParams(await deps.groups.encryptText(conversationId, deps.epoch(), clean), at, replyTo))
+    let result = await attempt()
+    if (!result.ok && (result.code === 'stale_epoch' || result.code === 'stale_key')) {
+      await deps.refreshEpoch()
+      result = await attempt()
+    }
+    if (result.ok) await refreshScheduled()
+    return result
+  }
+
+  /** Batalkan (atau buang dari daftar bila sudah gagal) satu jadwal. */
+  const cancelScheduled = async (id: string): Promise<boolean> => {
+    const ok = await deps.rpc<boolean>('seru24_cancel_scheduled', { p_id: id }).catch(() => false)
+    if (ok) await refreshScheduled()
+    return ok
   }
 
   /** Susul pesan baru/diedit/dihapus yang terlewat (tab tertidur, koneksi putus). */
@@ -429,8 +479,8 @@ export const createGroupChat = (deps: GroupChatDeps) => {
    * Kirim satu file: gelembung "mengirim…" tampil seketika, upload melaporkan progres lewat onProgress, lalu pesan
    * berisi kunci file (terenkripsi grup) dikirim. File yang sudah terunggah tapi pesannya gagal dihapus dari server.
    */
-  const sendFile = async (name: string, upload: (onProgress: (status: string) => void) => Promise<FileMessageBody>, replyTo: string | null = null) => {
-    const line = pendingLine(`📎 ${safeFileName(name)}`, replyTo)
+  const sendFile = async (name: string, upload: (onProgress: (status: string) => void) => Promise<FileMessageBody>, replyTo: string | null = null, label?: string) => {
+    const line = pendingLine(label ?? `📎 ${safeFileName(name)}`, replyTo)
     lines.push(line)
     emit()
     let uploaded: FileMessageBody | null = null
@@ -521,6 +571,9 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     resync,
     send,
     sendFile,
+    schedule,
+    cancelScheduled,
+    refreshScheduled,
     remove,
     quote,
     setMembers,

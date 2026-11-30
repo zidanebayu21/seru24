@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, BackHandler, FlatList, KeyboardAvoidingView, Platform, Pressable, Share, Text, TextInput, View } from 'react-native';
 import { MAX_TEXT_LENGTH } from '../../../web/shared/crypto';
-import { createTransferMeter, splitByFileLimit } from '../../../web/shared/file-core';
+import { createTransferMeter, isPreviewableImage, isVoiceFile, splitByFileLimit } from '../../../web/shared/file-core';
+import { SCHEDULE_ERRORS, formatScheduleTime, scheduledFailureText, validateScheduleTime } from '../../../web/shared/schedule-core';
 import { bubbleStatus, formatClock, formatDayLabel, formatTime, isSameDay, replySnippet, type FoundUser } from '../../../web/shared/chat-core';
 import type { GroupMember, GroupResult, GroupRole, GroupSummary } from '../../../web/shared/group-core';
 import { MAX_PINS } from '../../../web/shared/pin-core';
@@ -13,6 +14,10 @@ import { openGroupChat, type GroupChatSnapshot, type GroupLine } from '../lib/gr
 import { useDraft } from '../lib/draft';
 import { Button } from '../components/Button';
 import { FileCard } from '../components/FileCard';
+import { ImagePreview, releaseImagePreviews } from '../components/ImagePreview';
+import { ScheduleSheet } from '../components/ScheduleSheet';
+import { VoiceBubble } from '../components/VoiceBubble';
+import { onVoiceState, pauseVoice, playVoice, resumeVoice, stopVoice, type VoiceState } from '../lib/audio';
 import { downloadFile, findSavedFile, openSavedFile, pickFiles, uploadFile, type PickedFile } from '../lib/files';
 import { colors, themed, ui } from '../theme';
 
@@ -41,7 +46,7 @@ const REPORT_REASONS = [
   { value: 'other', label: 'Lainnya' },
 ];
 
-const EMPTY: GroupChatSnapshot = { lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, readSeq: 0 };
+const EMPTY: GroupChatSnapshot = { lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, scheduled: [], readSeq: 0 };
 const TOP_LOAD_PX = 80;
 
 const explain = (res: GroupResult, fallback: string) => GROUP_ERRORS[res.code ?? ''] ?? fallback;
@@ -61,6 +66,10 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   const [requests, setRequests] = useState<Array<{ user_id: string; username: string; display_name: string }>>([]);
   const [snap, setSnap] = useState<GroupChatSnapshot>(EMPTY);
   const [draft, setDraft] = useState('');
+  const [voice, setVoice] = useState<VoiceState | null>(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleBusy, setScheduleBusy] = useState(false);
+  const [scheduleError, setScheduleError] = useState('');
   const [presenceState, setPresenceState] = useState<GroupPresence>(EMPTY_GROUP_PRESENCE);
   const presenceRef = useRef<ReturnType<typeof openGroupPresence>>(null);
   const [changedKeys, setChangedKeys] = useState<string[]>([]);
@@ -176,6 +185,69 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     };
   }, [groupId]);
 
+  // pemutar pesan suara (modul native) dan file sementara pratinjau gambar dibersihkan saat layar ditutup
+  useEffect(() => {
+    const stop = onVoiceState(setVoice);
+    return () => {
+      stop();
+      stopVoice();
+      releaseImagePreviews();
+    };
+  }, []);
+
+  const toggleVoice = async (line: GroupLine) => {
+    const file = line.file;
+    if (!file) return;
+    if (voice?.id === file.id && voice.state === 'playing') return pauseVoice();
+    if (voice?.id === file.id && voice.state === 'paused') return resumeVoice();
+    setVoice({ id: file.id, state: 'loading', positionMs: 0, durationMs: 0 });
+    try {
+      await playVoice(file);
+    } catch {
+      setVoice(null);
+      setError('Pesan suara gagal dimuat');
+    }
+  };
+
+  const openSchedule = () => {
+    if (!draft.trim() || !groupRef.current) return;
+    setScheduleError('');
+    setScheduleOpen(true);
+  };
+
+  /** Jadwalkan draf: dienkripsi dengan group key epoch aktif; server melepasnya pada waktunya. */
+  const confirmSchedule = async (at: Date) => {
+    if (scheduleBusy) return;
+    const problem = validateScheduleTime(at, new Date());
+    if (problem) {
+      setScheduleError(SCHEDULE_ERRORS[problem] ?? '');
+      return;
+    }
+    setScheduleBusy(true);
+    setScheduleError('');
+    try {
+      const result = await chat.schedule(draft, at, replyingTo?.id ?? null);
+      if (!result.ok) {
+        setScheduleError(SCHEDULE_ERRORS[result.code ?? ''] ?? 'Gagal menjadwalkan pesan');
+        return;
+      }
+      setDraft('');
+      setReplyingTo(null);
+      setScheduleOpen(false);
+      setInfo('Pesan dijadwalkan');
+    } catch (e) {
+      setScheduleError(e instanceof Error && e.message ? e.message : 'Gagal menjadwalkan pesan');
+    } finally {
+      setScheduleBusy(false);
+    }
+  };
+
+  const cancelScheduled = (scheduleId: string) =>
+    Alert.alert('Batalkan pesan terjadwal?', undefined, [
+      { text: 'Tidak', style: 'cancel' },
+      { text: 'Batalkan', style: 'destructive', onPress: () => void chat.cancelScheduled(scheduleId) },
+    ]);
+
   const onDraftChange = (text: string) => {
     setDraft(text);
     if (text) presenceRef.current?.notifyTyping();
@@ -205,7 +277,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
         const meter = createTransferMeter('Mengunggah');
         onProgress('Mengenkripsi…');
         return uploadFile(groupId, file, (done, total) => onProgress(meter(done, total).label));
-      }, replyTo);
+      }, replyTo, isVoiceFile({ mime: file.mime }) ? '🎤 Pesan suara' : undefined);
       scrollToEnd();
       await sending;
     }
@@ -593,7 +665,11 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
                     <Text style={ui.muted} numberOfLines={2}>{quote.snippet}</Text>
                   </View>
                 ) : null}
-                {item.deleted ? <Text style={ui.muted}>Pesan dihapus</Text> : item.file ? (
+                {item.deleted ? <Text style={ui.muted}>Pesan dihapus</Text> : item.file && isVoiceFile(item.file) ? (
+                  <VoiceBubble file={item.file} voice={voice} pending={item.pending} onToggle={() => void toggleVoice(item)} />
+                ) : item.file ? (
+                  <View style={{ gap: 6 }}>
+                    {isPreviewableImage(item.file) ? <ImagePreview file={item.file} /> : null}
                   <FileCard
                     file={item.file}
                     progress={item.progress || downloads[item.key]?.progress}
@@ -602,6 +678,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
                     pending={item.pending}
                     onPress={() => void openOrDownload(item)}
                   />
+                  </View>
                 ) : item.text === null ? <Text style={ui.muted}>Pesan tidak dapat dibuka</Text> : <Text style={{ color: colors.text }}>{item.text}</Text>}
                 <Text style={[styles.time, item.failed ? { color: colors.danger } : null]}>
                   {snap.pinKeys.includes(item.key) ? '📌 ' : ''}
@@ -624,6 +701,25 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
           <Button label="Batal" variant="plain" onPress={() => setReplyingTo(null)} />
         </View>
       ) : null}
+      {snap.scheduled.map(item => (
+        <View key={item.row.id} style={[ui.row, styles.replying]}>
+          <Text style={{ color: item.row.status === 'failed' ? colors.danger : colors.accent, fontWeight: '600' }}>
+            {item.row.status === 'failed' ? 'Gagal' : formatScheduleTime(item.row.send_at, new Date())}
+          </Text>
+          <Text style={[ui.muted, styles.grow]} numberOfLines={1}>
+            {item.row.status === 'failed' ? scheduledFailureText(item.row) : (item.text ?? 'Pesan terjadwal')}
+          </Text>
+          <Button label="✕" variant="plain" onPress={() => cancelScheduled(item.row.id)} />
+        </View>
+      ))}
+      <ScheduleSheet
+        open={scheduleOpen}
+        busy={scheduleBusy}
+        error={scheduleError}
+        onClose={() => setScheduleOpen(false)}
+        onPick={at => void confirmSchedule(at)}
+        onInvalid={setScheduleError}
+      />
       <View style={ui.row}>
         <Button label="📎" variant="plain" disabled={!online} onPress={() => void attachFiles()} />
         <TextInput
@@ -636,6 +732,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
           multiline
           accessibilityLabel="Pesan"
         />
+        {draft.trim() ? <Button label="⏰" variant="plain" onPress={openSchedule} /> : null}
         <Button label="Kirim" onPress={() => void send()} disabled={!draft.trim()} />
       </View>
     </KeyboardAvoidingView>
