@@ -1,36 +1,48 @@
 <script setup lang="ts">
-// Chat grup E2EE. Group key dibuka di perangkat ini (shared/group-core.ts) dan selalu dicek dengan key_check.
+// Chat grup E2EE. Logika pesan (cache, pesan lama, balas, hapus, pin) ada di shared/group-chat-core.ts;
+// group key dibuka di perangkat ini (shared/group-core.ts) dan selalu dicek dengan key_check.
+import { MAX_TEXT_LENGTH } from '#shared/crypto'
+import { CHAT_PREFETCH_OFFSET, bubbleStatus, formatClock, formatDayLabel, formatTime, isSameDay, replySnippet } from '#shared/chat-core'
+import { searchMessages } from '#shared/search-core'
+import { MAX_PINS } from '#shared/pin-core'
+
 const route = useRoute()
 const id = String(route.params.id)
-
-interface Line { id: string; seq: number; mine: boolean; sender: string; text: string; time: string }
 
 const group = ref<GroupSummary | null>(null)
 const title = ref('Grup')
 const members = ref<GroupMember[]>([])
-const lines = ref<Line[]>([])
+const requests = ref<Array<{ user_id: string; username: string; display_name: string }>>([])
+const snap = shallowRef<GroupChatSnapshot>({ lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, readSeq: 0 })
 const draft = ref('')
+const replyingTo = ref<GroupLine | null>(null)
 const error = ref('')
 const info = ref('')
 const busy = ref(false)
 const panel = ref(false)
+const pinsOpen = ref(false)
 const newName = ref('')
 const addQuery = ref('')
 const inviteLink = ref('')
-const requests = ref<Array<{ user_id: string; username: string; display_name: string }>>([])
+const reportTarget = ref('')
+const reportReason = ref('')
+const scroller = ref<HTMLElement | null>(null)
+const flashKey = ref('')
 
 const isAdmin = computed(() => group.value?.role === 'owner' || group.value?.role === 'admin')
 const isOwner = computed(() => group.value?.role === 'owner')
-const label = (userId: string | null) => {
-  const m = members.value.find((x) => x.user_id === userId)
-  return m ? m.display_name || `@${m.username}` : 'Mantan anggota'
-}
+
+const REPORT_REASONS = [
+  { value: 'spam', label: 'Spam' },
+  { value: 'abuse', label: 'Pelecehan' },
+  { value: 'scam', label: 'Penipuan' },
+  { value: 'other', label: 'Lainnya' },
+]
 
 const GROUP_ERRORS: Record<string, string> = {
   forbidden: 'Anda tidak punya izin untuk aksi ini',
   not_member: 'Anda bukan anggota grup ini',
   epoch_conflict: 'Kunci grup baru saja berubah, coba lagi',
-  stale_epoch: 'Kunci grup baru saja berubah, coba lagi',
   stale_key: 'Kunci salah satu anggota berubah, coba lagi',
   unavailable: 'Pengguna tidak bisa ditambahkan (diblokir atau tidak aktif)',
   already_member: 'Pengguna sudah menjadi anggota',
@@ -41,38 +53,189 @@ const GROUP_ERRORS: Record<string, string> = {
 }
 const explain = (res: GroupResult, fallback: string) => GROUP_ERRORS[res.code ?? ''] ?? fallback
 
-const toLine = async (m: GroupMessage): Promise<Line | null> => {
-  const text = await groups.decryptText(m)
-  if (text === null) return null
-  const me = account.me?.id
-  return { id: m.id, seq: m.seq, mine: m.sender_id === me, sender: label(m.sender_id), text, time: formatTime(m.offline_sent_at ?? m.created_at) }
+const chat = openGroupChat(id, {
+  current: () => group.value?.key_epoch ?? 0,
+  refresh: async () => {
+    await loadInfo()
+    return group.value?.key_epoch ?? 0
+  },
+})
+const stopSnapshot = chat.subscribe((s) => { snap.value = s })
+
+const lines = computed(() => snap.value.lines)
+
+// ---- tampilan pesan ----
+const dayLabelAt = (index: number): string => {
+  const current = lines.value[index]
+  const previous = lines.value[index - 1]
+  if (!current || (previous && isSameDay(previous.createdAt, current.createdAt))) return ''
+  return formatDayLabel(current.createdAt)
+}
+/** Pesan beruntun dari pengirim yang sama di hari yang sama dirapatkan. */
+const isTight = (index: number): boolean => {
+  const current = lines.value[index]
+  const previous = lines.value[index - 1]
+  return Boolean(current && previous && current.senderId === previous.senderId && isSameDay(previous.createdAt, current.createdAt))
+}
+const showSender = (index: number) => {
+  const current = lines.value[index]
+  return Boolean(current && !current.mine && !isTight(index))
+}
+const status = (l: GroupLine) => {
+  // ✓✓ bila semua anggota yang mengizinkan tanda baca sudah membaca
+  const result = bubbleStatus(l, snap.value.readSeq)
+  return l.pending || l.failed ? result : { ...result, text: formatClock(l.createdAt) }
 }
 
+const scrollToBottom = async () => {
+  await nextTick()
+  scroller.value?.scrollTo({ top: scroller.value.scrollHeight })
+}
+const nearBottom = () => {
+  const el = scroller.value
+  return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 160
+}
+
+const loadOlder = async () => {
+  const el = scroller.value
+  const prevHeight = el?.scrollHeight ?? 0
+  const prevTop = el?.scrollTop ?? 0
+  await chat.loadOlder()
+  await nextTick()
+  if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
+}
+const onMessagesScroll = () => {
+  const el = scroller.value
+  if (!el || !snap.value.hasOlder || snap.value.loadingOlder) return
+  const items = el.querySelectorAll<HTMLElement>('.bubble')
+  if (items.length === 0) return
+  const anchor = items[Math.min(CHAT_PREFETCH_OFFSET, items.length - 1)]!
+  if (anchor.getBoundingClientRect().bottom >= el.getBoundingClientRect().top) void loadOlder()
+}
+
+// ---- memuat data ----
 const loadInfo = async () => {
   group.value = await groups.getGroup(id)
   title.value = (await groups.groupName(group.value)) ?? 'Grup (kunci tidak tersedia)'
   members.value = await groups.getMembers(id)
+  await chat.setMembers(members.value)
   requests.value = isAdmin.value ? await groups.listJoinRequests(id) : []
-}
-
-const loadMessages = async (afterSeq?: number) => {
-  const rows = await groups.fetchMessages(id, { afterSeq, limit: 50 })
-  const ordered = afterSeq === undefined ? [...rows].reverse() : rows
-  const fresh = (await Promise.all(ordered.map(toLine))).filter((l): l is Line => l !== null)
-  lines.value = afterSeq === undefined ? fresh : [...lines.value, ...fresh.filter((l) => !lines.value.some((x) => x.id === l.id))]
-  const last = rows.reduce((max, r) => Math.max(max, r.seq), 0)
-  if (last > 0) void rpc('seru24_mark_read', { p_conversation_id: id, p_seq: last }).catch(() => undefined)
 }
 
 const load = async () => {
   try {
     await loadInfo()
-    await loadMessages()
+    await chat.init()
+    await scrollToBottom()
   } catch {
     error.value = 'Gagal memuat grup'
   }
 }
 
+let resyncing = false
+const resync = async () => {
+  if (resyncing || !group.value) return
+  resyncing = true
+  try {
+    await loadInfo()
+    await chat.resync()
+  } catch {
+    // tetap tampil dari cache; dicoba lagi saat tab terlihat atau koneksi kembali
+  } finally {
+    resyncing = false
+  }
+}
+const onVisible = () => {
+  if (document.visibilityState === 'visible') void resync()
+}
+
+const stopInbox = onInbox(async (event, payload) => {
+  if (payload.conversation_id !== id) return
+  if (event === 'group_update') {
+    await loadInfo().catch(() => undefined)
+    await chat.resync().catch(() => undefined)
+    return
+  }
+  const stick = nearBottom()
+  await chat.onRealtime(event, payload)
+  if (event === 'message_new' && stick) await scrollToBottom()
+})
+
+onMounted(() => {
+  void load()
+  document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('online', resync)
+})
+onBeforeUnmount(() => {
+  stopInbox()
+  stopSnapshot()
+  document.removeEventListener('visibilitychange', onVisible)
+  window.removeEventListener('online', resync)
+})
+
+// ---- kirim, balas, hapus ----
+const send = async () => {
+  const text = draft.value.trim()
+  if (!text || !group.value) return
+  error.value = ''
+  const replyTo = replyingTo.value?.id ?? null
+  draft.value = ''
+  replyingTo.value = null
+  const sending = chat.send(text, replyTo)
+  await scrollToBottom()
+  await sending
+  await scrollToBottom()
+}
+
+const startReply = (l: GroupLine) => {
+  replyingTo.value = l
+  void nextTick(() => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus())
+}
+
+const confirmRemove = async (l: GroupLine) => {
+  if (!window.confirm('Hapus pesan ini?\nBerlaku untuk semua anggota dan tidak bisa dibatalkan.')) return
+  if (!(await chat.remove(l.key))) error.value = 'Pesan gagal dihapus'
+}
+
+const confirmClearChat = async () => {
+  if (window.confirm('Hapus riwayat grup di browser ini?\nPesan di server dan di perangkat lain tidak ikut terhapus.')) await chat.clearLocal()
+}
+
+// ---- cari pesan (hanya di perangkat) ----
+const searchOpen = ref(false)
+const searchQuery = ref('')
+const searchBusy = ref(false)
+const searchPool = ref<GroupLine[]>([])
+const searchInput = ref<HTMLInputElement | null>(null)
+const searchHits = computed(() => (searchOpen.value ? searchMessages(searchPool.value, searchQuery.value) : []))
+
+const openSearch = async () => {
+  searchOpen.value = true
+  await nextTick()
+  searchInput.value?.focus()
+  searchBusy.value = true
+  try {
+    searchPool.value = await chat.buildSearchPool()
+  } finally {
+    searchBusy.value = false
+  }
+}
+const closeSearch = () => {
+  searchOpen.value = false
+  searchQuery.value = ''
+  searchPool.value = []
+}
+const goToMessage = async (key: string) => {
+  closeSearch()
+  pinsOpen.value = false
+  if (!(await chat.ensureLoaded(key))) return
+  await nextTick()
+  scroller.value?.querySelector<HTMLElement>(`[data-key="${key}"]`)?.scrollIntoView({ block: 'center' })
+  flashKey.value = key
+  setTimeout(() => { if (flashKey.value === key) flashKey.value = '' }, 1800)
+}
+
+// ---- pengelolaan grup ----
 const run = async (action: () => Promise<GroupResult>, fallback: string, done = '') => {
   error.value = ''
   info.value = ''
@@ -94,38 +257,10 @@ const run = async (action: () => Promise<GroupResult>, fallback: string, done = 
   }
 }
 
-const send = async () => {
-  const text = draft.value.trim()
-  if (!text || !group.value) return
-  error.value = ''
-  busy.value = true
-  try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const params = await groups.encryptText(id, group.value.key_epoch, text)
-      const res = await rpc<GroupResult>('seru24_send_group_message', params)
-      if (res.ok) {
-        draft.value = ''
-        await loadMessages(lines.value.at(-1)?.seq ?? 0)
-        return
-      }
-      if (res.code !== 'stale_epoch') {
-        error.value = explain(res, 'Pesan gagal terkirim')
-        return
-      }
-      await loadInfo() // epoch berubah saat mengetik: ambil epoch terbaru lalu coba sekali lagi
-    }
-    error.value = explain({ ok: false, code: 'stale_epoch' }, 'Pesan gagal terkirim')
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : 'Pesan gagal terkirim'
-  } finally {
-    busy.value = false
-  }
-}
-
 const addByUsername = async () => {
   const username = addQuery.value.trim().toLowerCase().replace(/^@/, '')
   if (!username) return
-  const [user] = await rpc<FoundUser[]>('seru24_search_user', { p_username: username }).catch(() => [])
+  const [user] = await rpc<FoundUser[]>('seru24_search_user', { p_username: username }).catch(() => [] as FoundUser[])
   if (!user) {
     error.value = 'Pengguna tidak ditemukan'
     return
@@ -155,41 +290,97 @@ const decide = async (userId: string, approve: boolean) => {
 const leave = async () => {
   if (await run(() => groups.leave(id), 'Gagal keluar dari grup')) await navigateTo('/chats')
 }
-
-const stop = onInbox((event, payload) => {
-  if (payload.conversation_id !== id) return
-  if (event === 'group_update') void loadInfo().then(() => loadMessages(lines.value.at(-1)?.seq ?? 0)).catch(() => undefined)
-  else if (event === 'message_new') void loadMessages(lines.value.at(-1)?.seq ?? 0).catch(() => undefined)
-})
-onBeforeUnmount(stop)
-onMounted(load)
+const report = async () => {
+  if (!reportTarget.value || !reportReason.value) return
+  const res = await rpc<{ ok: boolean }>('seru24_report_user', { p_target: reportTarget.value, p_reason: reportReason.value }).catch(() => ({ ok: false }))
+  info.value = res.ok ? 'Laporan terkirim' : ''
+  error.value = res.ok ? '' : 'Laporan gagal dikirim'
+  if (res.ok) {
+    reportTarget.value = ''
+    reportReason.value = ''
+  }
+}
 </script>
 
 <template>
-  <main class="page">
-    <header class="top row">
-      <NuxtLink to="/chats" class="back" aria-label="Kembali">←</NuxtLink>
-      <h1 class="title grow">{{ title }}</h1>
-      <button type="button" @click="panel = !panel">{{ panel ? 'Tutup' : 'Info' }}</button>
+  <main class="chat">
+    <header class="bar row">
+      <NuxtLink to="/chats" class="back" aria-label="Kembali">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7" /></svg>
+      </NuxtLink>
+      <Avatar :name="title" :seed="id" :size="40" />
+      <div class="who">
+        <strong>{{ title }}</strong>
+        <p class="muted">{{ group ? `${group.member_count} anggota · terenkripsi end-to-end` : 'Memuat…' }}</p>
+      </div>
+      <button type="button" class="ghost icon" aria-label="Cari pesan" title="Cari pesan" :aria-expanded="searchOpen" @click="searchOpen ? closeSearch() : openSearch()">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" /></svg>
+      </button>
+      <button type="button" class="ghost" :aria-expanded="panel" @click="panel = !panel">Info</button>
     </header>
 
-    <section v-if="panel && group" class="panel">
+    <section v-if="snap.pins.length" class="panel pinbar" aria-label="Pesan tersemat">
+      <button type="button" class="pin-top" :aria-expanded="pinsOpen" @click="pinsOpen = !pinsOpen">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M9 3h6l-1 6 3 3v2h-4v6l-1 1-1-1v-6H7v-2l3-3z" /></svg>
+        <span class="pin-text">{{ replySnippet(snap.pins[0]) }}</span>
+        <span class="muted pin-count">{{ snap.pins.length }}/{{ MAX_PINS }}</span>
+      </button>
+      <ul v-if="pinsOpen" class="hits">
+        <li v-for="p in snap.pins" :key="p.key" class="pin-item">
+          <button type="button" class="hit" @click="goToMessage(p.key)">
+            <span class="hit-time">{{ formatTime(p.createdAt) }}</span>
+            <span class="hit-text">{{ replySnippet(p) }}</span>
+          </button>
+          <button type="button" class="ghost icon" aria-label="Lepas pin" title="Lepas pin" @click="chat.togglePin(p.key)">&times;</button>
+        </li>
+      </ul>
+    </section>
+
+    <section v-if="searchOpen" class="panel search" role="search">
+      <div class="row">
+        <input ref="searchInput" v-model="searchQuery" type="search" placeholder="Cari di grup ini" autocomplete="off" aria-label="Cari pesan" @keydown.esc="closeSearch">
+        <button type="button" class="ghost" @click="closeSearch">Tutup</button>
+      </div>
+      <p class="muted">Pencarian hanya di perangkat ini; tidak memakai server.</p>
+      <p v-if="searchBusy" class="muted">Menyiapkan pesan…</p>
+      <p v-else-if="searchQuery.trim() && searchHits.length === 0" class="muted">Tidak ada pesan yang cocok.</p>
+      <ul v-if="searchHits.length" class="hits">
+        <li v-for="hit in searchHits" :key="hit.key">
+          <button type="button" class="hit" @click="goToMessage(hit.key)">
+            <span class="hit-time">{{ formatTime(hit.createdAt) }}</span>
+            <span class="hit-text">{{ hit.before }}<mark>{{ hit.match }}</mark>{{ hit.after }}</span>
+          </button>
+        </li>
+      </ul>
+    </section>
+
+    <section v-if="panel && group" class="panel stack">
       <p v-if="group.rotation_needed && isAdmin" class="warn">
         Ada anggota yang keluar. Ganti kunci grup agar ia tidak bisa membaca pesan baru.
       </p>
       <h2>{{ group.member_count }} anggota</h2>
       <ul class="members">
-        <li v-for="m in members" :key="m.user_id" class="row">
+        <li v-for="m in members" :key="m.user_id" class="row wrap">
           <span class="grow">{{ m.display_name || `@${m.username}` }} <span class="muted">@{{ m.username }} · {{ m.role }}</span></span>
-          <template v-if="m.user_id !== account.me?.id && m.role !== 'owner'">
-            <button v-if="isOwner" type="button" :disabled="busy" @click="setRole(m, m.role === 'admin' ? 'member' : 'admin')">
-              {{ m.role === 'admin' ? 'Cabut admin' : 'Jadikan admin' }}
-            </button>
-            <button v-if="isOwner" type="button" :disabled="busy" @click="setRole(m, 'owner')">Pindah pemilik</button>
-            <button v-if="isAdmin && (isOwner || m.role === 'member')" type="button" :disabled="busy" @click="remove(m)">Keluarkan</button>
+          <template v-if="m.user_id !== account.me?.id">
+            <template v-if="m.role !== 'owner'">
+              <button v-if="isOwner" type="button" :disabled="busy" @click="setRole(m, m.role === 'admin' ? 'member' : 'admin')">
+                {{ m.role === 'admin' ? 'Cabut admin' : 'Jadikan admin' }}
+              </button>
+              <button v-if="isOwner" type="button" :disabled="busy" @click="setRole(m, 'owner')">Pindah pemilik</button>
+              <button v-if="isAdmin && (isOwner || m.role === 'member')" type="button" class="danger" :disabled="busy" @click="remove(m)">Keluarkan</button>
+            </template>
+            <button type="button" :disabled="busy" @click="reportTarget = reportTarget === m.user_id ? '' : m.user_id">Laporkan</button>
           </template>
         </li>
       </ul>
+      <div v-if="reportTarget" class="row wrap">
+        <select v-model="reportReason" aria-label="Alasan laporan">
+          <option value="">Laporkan karena…</option>
+          <option v-for="r in REPORT_REASONS" :key="r.value" :value="r.value">{{ r.label }}</option>
+        </select>
+        <button type="button" :disabled="!reportReason" @click="report">Kirim laporan</button>
+      </div>
 
       <template v-if="isAdmin">
         <form class="row" @submit.prevent="addByUsername">
@@ -202,7 +393,7 @@ onMounted(load)
           <input id="rename-input" v-model="newName" placeholder="Ganti nama grup" maxlength="100" autocomplete="off">
           <button type="submit" :disabled="busy || !newName.trim()">Ganti</button>
         </form>
-        <div class="row">
+        <div class="row wrap">
           <button type="button" :disabled="busy" @click="makeInvite">Buat link undangan</button>
           <button type="button" :disabled="busy" @click="rotate">Ganti kunci grup</button>
         </div>
@@ -210,7 +401,7 @@ onMounted(load)
         <template v-if="requests.length">
           <h2>Permintaan bergabung</h2>
           <ul class="members">
-            <li v-for="r in requests" :key="r.user_id" class="row">
+            <li v-for="r in requests" :key="r.user_id" class="row wrap">
               <span class="grow">{{ r.display_name || `@${r.username}` }} <span class="muted">@{{ r.username }}</span></span>
               <button type="button" class="primary" :disabled="busy" @click="decide(r.user_id, true)">Setujui</button>
               <button type="button" :disabled="busy" @click="decide(r.user_id, false)">Tolak</button>
@@ -218,46 +409,121 @@ onMounted(load)
           </ul>
         </template>
       </template>
-      <button type="button" class="danger" :disabled="busy" @click="leave">Keluar dari grup</button>
+      <div class="row wrap">
+        <button type="button" class="danger" @click="confirmClearChat">Hapus riwayat grup di browser ini</button>
+        <button type="button" class="danger" :disabled="busy" @click="leave">Keluar dari grup</button>
+      </div>
     </section>
 
-    <ul class="msgs" aria-live="polite">
-      <li v-for="l in lines" :key="l.id" :class="['bubble', { mine: l.mine }]">
-        <span v-if="!l.mine" class="who">{{ l.sender }}</span>
-        <span class="text">{{ l.text }}</span>
-        <span class="time">{{ l.time }}</span>
-      </li>
-    </ul>
-    <p v-if="!lines.length" class="muted empty">Belum ada pesan.</p>
+    <div ref="scroller" class="messages" @scroll.passive="onMessagesScroll">
+      <p v-if="snap.loadingOlder" class="older muted">Memuat pesan lama…</p>
+      <button v-else-if="snap.hasOlder" type="button" class="older" @click="loadOlder">Muat pesan lama</button>
+      <template v-for="(l, i) in lines" :key="l.key">
+        <div v-if="dayLabelAt(i)" class="day"><span>{{ dayLabelAt(i) }}</span></div>
+        <div class="bubble" :data-key="l.key" :class="{ mine: l.mine, revised: l.revised, failed: l.failed, tight: isTight(i), flash: flashKey === l.key }">
+          <span v-if="showSender(i)" class="sender">{{ l.sender }}</span>
+          <div v-if="l.replyTo && !l.deleted" class="quote">
+            <strong v-if="chat.quote(l).who">{{ chat.quote(l).who }}</strong>
+            <span>{{ chat.quote(l).snippet }}</span>
+          </div>
+          <p v-if="l.deleted" class="muted"><em>Pesan dihapus</em></p>
+          <p v-else-if="l.text === null" class="muted"><em>Pesan tidak dapat dibuka</em></p>
+          <p v-else class="text">{{ l.text }}</p>
+          <div class="foot row">
+            <span class="muted">{{ status(l).text }}</span>
+            <span v-if="status(l).ticks" class="ticks" :class="{ read: status(l).read }" :aria-label="status(l).read ? 'Dibaca semua' : 'Terkirim'">{{ status(l).ticks }}</span>
+            <button
+              v-if="l.id && !l.pending && !l.deleted"
+              type="button"
+              class="icon-pin"
+              :class="{ on: snap.pinKeys.includes(l.key) }"
+              :aria-pressed="snap.pinKeys.includes(l.key)"
+              :disabled="!snap.pinKeys.includes(l.key) && snap.pinFull"
+              :aria-label="snap.pinKeys.includes(l.key) ? 'Lepas pin' : 'Sematkan pesan'"
+              :title="snap.pinKeys.includes(l.key) ? 'Lepas pin' : snap.pinFull ? `Maksimal ${MAX_PINS} pin, lepas satu dulu` : 'Sematkan'"
+              @click="chat.togglePin(l.key)"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M9 3h6l-1 6 3 3v2h-4v6l-1 1-1-1v-6H7v-2l3-3z" /></svg>
+            </button>
+            <button v-if="l.id && !l.pending && !l.deleted" type="button" class="icon-reply" aria-label="Balas pesan" title="Balas" @click="startReply(l)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8L5 13l5 5" /><path d="M5 13h9a5 5 0 0 1 5 5" /></svg>
+            </button>
+            <button v-if="l.mine && l.id && !l.deleted" type="button" class="icon-del" aria-label="Hapus pesan" title="Hapus pesan" @click="confirmRemove(l)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /></svg>
+            </button>
+          </div>
+        </div>
+      </template>
+      <p v-if="snap.ready && !lines.length" class="muted empty">Belum ada pesan.</p>
+    </div>
 
     <p v-if="info" class="muted" role="status">{{ info }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <form class="row composer" @submit.prevent="send">
-      <label for="group-message-input" class="sr-only">Pesan</label>
-      <input id="group-message-input" v-model="draft" placeholder="Tulis pesan" maxlength="4000" autocomplete="off">
-      <button class="primary" type="submit" :disabled="busy || !draft.trim()">Kirim</button>
+    <div v-if="replyingTo" class="replying row">
+      <div class="quote grow">
+        <strong>Membalas {{ replyingTo.mine ? 'diri sendiri' : replyingTo.sender }}</strong>
+        <span>{{ replySnippet(replyingTo) }}</span>
+      </div>
+      <button type="button" class="icon-del" aria-label="Batal membalas" title="Batal" @click="replyingTo = null">&times;</button>
+    </div>
+    <form class="composer row" @submit.prevent="send">
+      <label for="group-message-draft" class="sr-only">Tulis pesan</label>
+      <textarea
+        id="group-message-draft"
+        v-model="draft"
+        rows="1"
+        :maxlength="MAX_TEXT_LENGTH"
+        placeholder="Tulis pesan"
+        @keydown.enter.exact.prevent="send"
+      />
+      <button class="primary send" type="submit" aria-label="Kirim pesan" :disabled="!draft.trim()">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="M13 6l6 6-6 6" /></svg>
+      </button>
     </form>
   </main>
 </template>
 
 <style scoped>
-.page { max-width: 640px; margin: 0 auto; padding: 16px; display: grid; gap: 12px; }
-.title { margin: 0; font-size: 20px; letter-spacing: -.02em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.back { font-size: 22px; text-decoration: none; color: inherit; }
+.chat { max-width: 760px; margin: 0 auto; height: 100dvh; display: flex; flex-direction: column; padding: 10px 14px; gap: 8px; }
+.bar { gap: 10px; }
+.back { color: inherit; display: grid; place-items: center; }
+.who { flex: 1; min-width: 0; display: grid; }
+.who strong, .who p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; }
 .grow { flex: 1; min-width: 0; }
-.row input { flex: 1; }
-.panel { display: grid; gap: 10px; padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
-.panel h2 { margin: 4px 0 0; font-size: 15px; }
+.wrap { flex-wrap: wrap; }
+.panel { display: grid; gap: 8px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
+.stack { max-height: 45vh; overflow-y: auto; }
+.panel h2 { margin: 2px 0 0; font-size: 15px; }
+.panel .row input { flex: 1; }
 .warn { margin: 0; color: var(--danger); font-size: 14px; }
-.members { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
-.members li { flex-wrap: wrap; }
 .danger { color: var(--danger); }
-.msgs { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
-.bubble { display: grid; gap: 2px; max-width: 80%; padding: 8px 12px; border-radius: 14px; background: var(--surface); border: 1px solid var(--border); justify-self: start; }
-.bubble.mine { justify-self: end; background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
-.who { font-size: 12px; font-weight: 600; color: var(--accent); }
-.text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.time { font-size: 11px; color: var(--muted); justify-self: end; }
+.members { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.pin-top { display: flex; align-items: center; gap: 8px; width: 100%; background: none; border: 0; padding: 0; color: inherit; text-align: left; }
+.pin-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hits { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; max-height: 38vh; overflow-y: auto; }
+.pin-item { display: flex; align-items: center; gap: 6px; }
+.hit { flex: 1; display: grid; gap: 2px; text-align: left; background: none; border: 0; padding: 6px 4px; color: inherit; }
+.hit-time { font-size: 11px; color: var(--muted); }
+.hit-text { overflow-wrap: anywhere; }
+.messages { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding: 4px 2px; }
+.older { align-self: center; font-size: 13px; }
+.day { align-self: center; margin: 8px 0 2px; font-size: 12px; color: var(--muted); }
+.bubble { display: grid; gap: 3px; max-width: 82%; align-self: flex-start; padding: 8px 12px; border-radius: 14px; background: var(--surface); border: 1px solid var(--border); }
+.bubble.mine { align-self: flex-end; background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
+.bubble.revised { border-style: dashed; }
+.bubble.failed { border-color: var(--danger); }
+.bubble.tight { margin-top: -3px; }
+.bubble.flash { outline: 2px solid var(--accent); }
+.sender { font-size: 12px; font-weight: 600; color: var(--accent); }
+.quote { display: grid; gap: 1px; padding: 4px 8px; border-left: 3px solid var(--accent); border-radius: 4px; background: color-mix(in srgb, var(--accent) 8%, transparent); font-size: 13px; }
+.text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.foot { justify-content: flex-end; gap: 6px; font-size: 11px; }
+.ticks { color: var(--muted); }
+.ticks.read { color: var(--accent); }
+.icon-pin, .icon-reply, .icon-del { background: none; border: 0; padding: 2px; color: var(--muted); cursor: pointer; line-height: 0; }
+.icon-pin.on { color: var(--accent); }
 .empty { text-align: center; padding: 24px 0; }
-.composer { position: sticky; bottom: 0; padding: 8px 0; background: var(--bg, transparent); }
+.replying { padding: 6px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+.composer { gap: 8px; align-items: flex-end; }
+.composer textarea { flex: 1; resize: none; max-height: 140px; }
 </style>

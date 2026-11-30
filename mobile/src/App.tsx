@@ -86,7 +86,7 @@ const App = () => {
   useEffect(() => onThemeChange(() => setThemeTick(themeVersion())), []);
 
   useEffect(() => {
-    activeConversation.current = screen.name === 'chat' ? screen.conversation.id : null;
+    activeConversation.current = screen.name === 'chat' ? screen.conversation.id : screen.name === 'group' ? screen.groupId : null;
     if (signedIn) updateNotificationPresence(activeConversation.current);
   }, [screen, signedIn]);
 

@@ -50,19 +50,24 @@ export const disableNotifications = () => {
   writePref(false)
 }
 
-/** Dengarkan pesan masuk; dipanggil saat akun siap. openConversation = navigasi ke percakapan. */
-export const startNotifications = (currentPath: () => string, openConversation: (id: string) => void) => {
+/** Halaman percakapan: pesan grup membawa key_epoch (chat 1-ke-1 tidak), dan grup punya halaman sendiri. */
+export const conversationPath = (conversationId: string, payload: Record<string, unknown>) =>
+  `${payload.key_epoch == null ? '/chats' : '/grup'}/${conversationId}`
+
+/** Dengarkan pesan masuk; dipanggil saat akun siap. openConversation = navigasi ke halaman percakapan (path). */
+export const startNotifications = (currentPath: () => string, openConversation: (path: string) => void) => {
   if (unsubscribe || !notifyState.supported) return
   unsubscribe = onInbox((event, payload) => {
     if (event !== 'message_new' || !notifyState.enabled || payload.sender_id === account.me?.id) return
     const conversationId = String(payload.conversation_id)
+    const path = conversationPath(conversationId, payload)
     // sedang membuka percakapan itu di tab aktif: tidak perlu notifikasi
-    if (!document.hidden && currentPath() === `/chats/${conversationId}`) return
+    if (!document.hidden && currentPath() === path) return
 
     const notification = new Notification('seru24', { body: 'Pesan baru', tag: conversationId, icon: '/favicon.ico' })
     notification.onclick = () => {
       window.focus()
-      openConversation(conversationId)
+      openConversation(path)
       notification.close()
     }
   })

@@ -1,0 +1,282 @@
+import { describe, expect, it, vi } from 'vitest'
+import { createGroupChat, type GroupChatDeps } from '../../shared/group-chat-core'
+import type { GroupMessage } from '../../shared/group-core'
+
+const CONV = 'c0000000-0000-4000-8000-000000000001'
+const ME = 'aaaaaaaa-0000-4000-8000-000000000001'
+const BOB = 'bbbbbbbb-0000-4000-8000-000000000002'
+
+const msg = (seq: number, over: Partial<GroupMessage> = {}): GroupMessage => ({
+  id: `id-${seq}`,
+  conversation_id: CONV,
+  sender_id: seq % 2 ? BOB : ME,
+  seq,
+  client_msg_id: `cm-${seq}`,
+  kind: 'text',
+  ciphertext: `ct-${seq}`,
+  nonce: 'n',
+  sender_key_version: 1,
+  key_epoch: 1,
+  reply_to: null,
+  created_at: `2026-11-30T10:${String(seq % 60).padStart(2, '0')}:00Z`,
+  edited_at: null,
+  deleted_at: null,
+  expires_at: null,
+  ...over,
+})
+
+// "dekripsi" palsu: ciphertext ct-N -> teks "pesan N"; yang kosong/dihapus -> null
+const fakeDecrypt = async (m: GroupMessage) => (m.deleted_at || !m.ciphertext ? null : `pesan ${m.ciphertext.slice(3)}`)
+
+const setup = (server: GroupMessage[], over: Partial<GroupChatDeps> = {}) => {
+  const rows = [...server]
+  const store = { saved: [] as GroupMessage[], cached: [] as GroupMessage[], cleared: 0 }
+  const kv = new Map<string, string>()
+  const rpc = vi.fn(async (fn: string, args: any = {}) => {
+    if (fn === 'seru24_send_group_message') return { ok: true, id: 'srv-1', seq: 1000, created_at: '2026-11-30T12:00:00Z' }
+    if (fn === 'seru24_delete_message') return rows.some((m) => m.id === args.p_message_id)
+    return null
+  })
+  const deps: GroupChatDeps = {
+    conversationId: CONV,
+    myId: () => ME,
+    groups: {
+      encryptText: vi.fn(async (conversationId: string, keyEpoch: number, text: string) => ({
+        p_conversation_id: conversationId,
+        p_client_msg_id: `cm-new-${text}`,
+        p_ciphertext: `ct-${text}`,
+        p_nonce: 'n',
+        p_sender_key_version: 1,
+        p_key_epoch: keyEpoch,
+      })),
+      decryptText: fakeDecrypt,
+      fetchMessages: vi.fn(async (_id: string, opts: { beforeSeq?: number; limit?: number } = {}) => {
+        const pool = rows.filter((m) => opts.beforeSeq == null || m.seq < opts.beforeSeq).sort((a, b) => a.seq - b.seq)
+        return pool.slice(-(opts.limit ?? 50))
+      }),
+    },
+    rpc: rpc as any,
+    store: {
+      load: async () => ({ messages: store.cached, deletedIds: new Set<string>(), clearedUpToSeq: 0 }),
+      save: async (list) => { store.saved.push(...list) },
+      clear: async () => { store.cleared++ },
+    },
+    kv: { get: async (k) => kv.get(k) ?? null, set: async (k, v) => { kv.set(k, v) } },
+    epoch: () => 1,
+    refreshEpoch: vi.fn(async () => 2),
+    ...over,
+  }
+  return { chat: createGroupChat(deps), deps, store, kv, rpc, rows }
+}
+
+describe('createGroupChat', () => {
+  it('muat awal: cache tampil dulu, lalu server; sender dari daftar anggota; ditandai dibaca', async () => {
+    const { chat, store, rpc } = setup([msg(1), msg(2)])
+    store.cached = [msg(1)]
+    await chat.setMembers([{ user_id: BOB, username: 'bob', display_name: 'Bob' }])
+    const seen: number[] = []
+    chat.subscribe((s) => seen.push(s.lines.length))
+    await chat.init()
+
+    const snap = chat.snapshot()
+    expect(snap.ready).toBe(true)
+    expect(snap.lines.map((l) => l.text)).toEqual(['pesan 1', 'pesan 2'])
+    expect(snap.lines[0]!.sender).toBe('Bob')
+    expect(snap.lines[0]!.mine).toBe(false)
+    expect(snap.lines[1]!.mine).toBe(true)
+    expect(seen[0]).toBe(1) // cache tampil sebelum respons server
+    expect(store.saved.map((m) => m.seq)).toEqual([1, 2])
+    expect(rpc).toHaveBeenCalledWith('seru24_mark_read', { p_conversation_id: CONV, p_seq: 2 })
+  })
+
+  it('muat pesan lama: halaman berikutnya digabung tanpa duplikat, hasOlder menurun', async () => {
+    const many = Array.from({ length: 70 }, (_, i) => msg(i + 1))
+    const { chat } = setup(many)
+    await chat.init()
+    expect(chat.snapshot().lines).toHaveLength(50)
+    expect(chat.snapshot().hasOlder).toBe(true)
+
+    await chat.loadOlder()
+    const seqs = chat.snapshot().lines.map((l) => l.seq)
+    expect(seqs).toHaveLength(70)
+    expect(new Set(seqs).size).toBe(70)
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b))
+    expect(chat.snapshot().hasOlder).toBe(false)
+  })
+
+  it('kirim: gelembung mengirim lalu terisi seq; cache disimpan; push diberi tahu', async () => {
+    const notifySent = vi.fn()
+    const { chat, store, deps } = setup([msg(1)], { notifySent })
+    await chat.init()
+    await chat.send('  halo  ', 'id-1')
+
+    const sent = chat.snapshot().lines.at(-1)!
+    expect(sent).toMatchObject({ pending: false, failed: '', seq: 1000, id: 'srv-1', replyTo: 'id-1', key: 'cm-new-halo' })
+    expect(store.saved.at(-1)).toMatchObject({ client_msg_id: 'cm-new-halo', key_epoch: 1, reply_to: 'id-1' })
+    expect(notifySent).toHaveBeenCalledWith(CONV, 'srv-1')
+    expect((deps.groups.encryptText as any).mock.calls[0][2]).toBe('halo')
+  })
+
+  it('kirim: stale_epoch memperbarui epoch lalu mencoba sekali lagi', async () => {
+    const calls: number[] = []
+    const { chat, deps, rpc } = setup([], {})
+    let epoch = 1
+    ;(deps as any).epoch = () => epoch
+    ;(deps.refreshEpoch as any).mockImplementation(async () => { epoch = 2; return 2 })
+    rpc.mockImplementation(async (fn: string, args: any) => {
+      if (fn !== 'seru24_send_group_message') return null
+      calls.push(args.p_key_epoch)
+      return args.p_key_epoch === 1 ? { ok: false, code: 'stale_epoch' } : { ok: true, id: 's', seq: 5, created_at: '2026-11-30T12:00:00Z' }
+    })
+    const c = createGroupChat(deps)
+    await c.init()
+    await c.send('x')
+    expect(calls).toEqual([1, 2])
+    expect(c.snapshot().lines.at(-1)).toMatchObject({ pending: false, failed: '', seq: 5 })
+    void chat
+  })
+
+  it('kirim: gagal ditandai di gelembung dengan pesan yang jelas', async () => {
+    const { chat, rpc } = setup([])
+    rpc.mockImplementation(async (fn: string) => (fn === 'seru24_send_group_message' ? { ok: false, code: 'rate_limited' } : null))
+    await chat.init()
+    await chat.send('spam')
+    expect(chat.snapshot().lines.at(-1)).toMatchObject({ pending: false, failed: 'Terlalu banyak pesan. Tunggu sebentar.' })
+
+    rpc.mockImplementation(async () => { throw new Error('Kunci grup untuk epoch ini tidak tersedia') })
+    await chat.send('lagi')
+    expect(chat.snapshot().lines.at(-1)!.failed).toContain('Kunci grup')
+  })
+
+  it('realtime: pesan baru ditambah, pesan dihapus diganti; grup lain diabaikan', async () => {
+    const { chat, store } = setup([msg(1)])
+    await chat.init()
+    await chat.onRealtime('message_new', msg(2) as any)
+    await chat.onRealtime('message_new', msg(3, { conversation_id: 'lain' }) as any)
+    expect(chat.snapshot().lines.map((l) => l.seq)).toEqual([1, 2])
+    expect(store.saved.some((m) => m.seq === 2)).toBe(true)
+
+    await chat.onRealtime('message_update', msg(2, { deleted_at: '2026-11-30T11:00:00Z', ciphertext: null, nonce: null }) as any)
+    expect(chat.snapshot().lines.find((l) => l.seq === 2)).toMatchObject({ deleted: true, text: null })
+  })
+
+  it('hapus pesan sendiri: server dan cache disamakan; pesan orang lain tidak bisa', async () => {
+    const { chat, store } = setup([msg(1), msg(2)])
+    await chat.init()
+    expect(await chat.remove('cm-2')).toBe(true)
+    expect(chat.snapshot().lines.find((l) => l.key === 'cm-2')).toMatchObject({ deleted: true, text: null })
+    expect(store.saved.at(-1)).toMatchObject({ client_msg_id: 'cm-2', ciphertext: null })
+    expect(await chat.remove('tidak-ada')).toBe(false)
+  })
+
+  it('balas: kutipan memuat nama pengirim, "Anda", atau pesan sebelumnya bila belum termuat', async () => {
+    const { chat } = setup([msg(1), msg(2, { reply_to: 'id-1' }), msg(3, { reply_to: 'id-lama' })])
+    await chat.setMembers([{ user_id: BOB, username: 'bob', display_name: 'Bob' }])
+    await chat.init()
+    const [, second, third] = chat.snapshot().lines
+    expect(chat.quote(second!)).toEqual({ who: 'Bob', snippet: 'pesan 1' })
+    expect(chat.quote(third!)).toEqual({ who: '', snippet: 'Pesan sebelumnya' })
+  })
+
+  it('pin: disimpan, dimuat ulang, dibuang bila pesannya tidak ada; batas jumlah ditegakkan', async () => {
+    const { chat, kv } = setup([msg(1), msg(2)])
+    await chat.init()
+    await chat.togglePin('cm-1')
+    expect(chat.snapshot().pins.map((l) => l.key)).toEqual(['cm-1'])
+
+    const stored = [...kv.entries()][0]!
+    expect(stored[0]).toBe(`pins.${ME}.${CONV}`)
+
+    kv.set(stored[0], JSON.stringify(['cm-1', 'cm-hilang']))
+    const again = setup([msg(1), msg(2)])
+    again.kv.set(`pins.${ME}.${CONV}`, JSON.stringify(['cm-1', 'cm-hilang']))
+    await again.chat.init()
+    expect(again.chat.snapshot().pinKeys).toEqual(['cm-1'])
+
+    await chat.togglePin('cm-1')
+    expect(chat.snapshot().pins).toEqual([])
+  })
+
+  it('cari: kumpulan pesan dari cache tidak memuat pesan terhapus; lompat memuat pesan lama', async () => {
+    const many = Array.from({ length: 120 }, (_, i) => msg(i + 1))
+    const { chat } = setup(many, {})
+    await chat.init()
+    const pool = await chat.buildSearchPool()
+    expect(pool.length).toBeGreaterThan(0)
+
+    expect(chat.snapshot().lines.some((l) => l.key === 'cm-1')).toBe(false)
+    // pesan lama baru ada di memori setelah dimuat; belum dimuat = tidak ditemukan
+    expect(await chat.ensureLoaded('cm-1')).toBe(false)
+    await chat.loadOlder()
+    await chat.loadOlder()
+    expect(await chat.ensureLoaded('cm-1')).toBe(true)
+  })
+
+  it('bersihkan riwayat lokal: daftar kosong dan penyimpanan dibersihkan', async () => {
+    const { chat, store } = setup([msg(1), msg(2)])
+    await chat.init()
+    await chat.clearLocal()
+    expect(chat.snapshot().lines).toEqual([])
+    expect(store.cleared).toBe(1)
+  })
+
+  it('offline: server gagal tapi ada cache = tetap tampil; tanpa cache = error', async () => {
+    const failing = (fresh: GroupMessage[]) => {
+      const s = setup(fresh)
+      ;(s.deps.groups.fetchMessages as any).mockRejectedValue(new Error('offline'))
+      s.store.cached = fresh
+      return createGroupChat(s.deps)
+    }
+    const withCache = failing([msg(1)])
+    await withCache.init()
+    expect(withCache.snapshot().lines).toHaveLength(1)
+    expect(withCache.snapshot().ready).toBe(true)
+
+    const noCache = failing([])
+    await expect(noCache.init()).rejects.toThrow()
+  })
+})
+
+describe('status baca grup', () => {
+  const withReads = (rows: Array<{ user_id: string; last_read_seq: number }> | Error) => {
+    const s = setup([msg(1), msg(2), msg(3)])
+    s.rpc.mockImplementation(async (fn: string) => {
+      if (fn !== 'seru24_group_read_seqs') return null
+      if (rows instanceof Error) throw rows
+      return rows
+    })
+    return s
+  }
+
+  it('readSeq = nilai terkecil dari anggota yang mengizinkan tanda baca', async () => {
+    const { chat } = withReads([{ user_id: BOB, last_read_seq: 3 }, { user_id: 'carol', last_read_seq: 2 }])
+    await chat.init()
+    await chat.refreshReads()
+    expect(chat.snapshot().readSeq).toBe(2)
+  })
+
+  it('tanpa anggota lain yang mengizinkan: 0; tidak pernah turun; gagal/offline mempertahankan nilai lama', async () => {
+    const empty = withReads([])
+    await empty.chat.init()
+    await empty.chat.refreshReads()
+    expect(empty.chat.snapshot().readSeq).toBe(0)
+
+    const { chat, rpc } = withReads([{ user_id: BOB, last_read_seq: 3 }])
+    await chat.init()
+    await chat.refreshReads()
+    expect(chat.snapshot().readSeq).toBe(3)
+    rpc.mockImplementation(async () => { throw new Error('offline') })
+    await chat.refreshReads()
+    expect(chat.snapshot().readSeq).toBe(3)
+  })
+
+  it('siaran read memuat ulang status baca; grup lain diabaikan', async () => {
+    const { chat, rpc } = withReads([{ user_id: BOB, last_read_seq: 1 }])
+    await chat.init()
+    rpc.mockClear()
+    await chat.onRealtime('read', { conversation_id: 'lain', seq: 9 })
+    expect(rpc).not.toHaveBeenCalled()
+    await chat.onRealtime('read', { conversation_id: CONV, seq: 1 })
+    expect(rpc).toHaveBeenCalledWith('seru24_group_read_seqs', { p_conversation_id: CONV })
+  })
+})

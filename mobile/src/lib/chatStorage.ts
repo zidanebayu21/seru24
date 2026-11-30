@@ -6,6 +6,12 @@ import type { Conversation } from '../../../web/shared/chat-core';
 import type { ChatMessage } from '../../../web/shared/e2ee-core';
 import { readSecure, removeSecure, writeSecure } from './core';
 
+/** Pesan yang bisa dicache: chat 1-ke-1 (ChatMessage) dan grup (GroupMessage); isinya tetap ciphertext. */
+interface CachedRow {
+  client_msg_id: string;
+  seq: number;
+}
+
 interface NativeChatStoreModule {
   saveConversations: (userId: string, rows: Array<{ cacheKey: string; conversationId: string; sealed: string }>) => Promise<void>;
   loadConversations: (userId: string) => Promise<string[]>;
@@ -142,10 +148,10 @@ export const loadLocalConversations = async (userId: string): Promise<Conversati
 };
 
 /** Simpan atau perbarui pesan percakapan ke penyimpanan lokal HP (terenkripsi AES-256-GCM). */
-export const saveLocalMessages = async (
+export const saveLocalMessages = async <T extends CachedRow = ChatMessage>(
   userId: string,
   conversationId: string,
-  messages: ChatMessage[],
+  messages: T[],
 ): Promise<void> => {
   if (!userId || !conversationId || messages.length === 0) return;
   const key = await getOrCreateWrapKey(userId);
@@ -171,11 +177,11 @@ export const saveLocalMessages = async (
 };
 
 /** Muat pesan lokal dan penanda pesan yang sudah dihapus lokal untuk satu percakapan. */
-export const loadLocalConversationState = async (
+export const loadLocalConversationState = async <T extends CachedRow = ChatMessage>(
   userId: string,
   conversationId: string,
-): Promise<{ messages: ChatMessage[]; deletedIds: Set<string>; clearedUpToSeq: number }> => {
-  const empty = { messages: [], deletedIds: new Set<string>(), clearedUpToSeq: 0 };
+): Promise<{ messages: T[]; deletedIds: Set<string>; clearedUpToSeq: number }> => {
+  const empty = { messages: [] as T[], deletedIds: new Set<string>(), clearedUpToSeq: 0 };
   if (!userId || !conversationId) return empty;
 
   let sealedList: string[] = [];
@@ -206,8 +212,8 @@ export const loadLocalConversationState = async (
   if (!key) return { messages: [], deletedIds, clearedUpToSeq };
 
   const messages = sealedList
-    .map(raw => openJson<ChatMessage>(key, raw))
-    .filter((m): m is ChatMessage => m !== null && !deletedIds.has(m.client_msg_id) && m.seq > clearedUpToSeq)
+    .map(raw => openJson<T>(key, raw))
+    .filter((m): m is T => m !== null && !deletedIds.has(m.client_msg_id) && m.seq > clearedUpToSeq)
     .sort((a, b) => a.seq - b.seq);
 
   return { messages, deletedIds, clearedUpToSeq };

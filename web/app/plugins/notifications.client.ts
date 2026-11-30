@@ -7,7 +7,7 @@ export default defineNuxtPlugin(() => {
     () => account.status,
     (status) => {
       if (status === 'ready') {
-        startNotifications(() => router.currentRoute.value.path, (id) => router.push(`/chats/${id}`))
+        startNotifications(() => router.currentRoute.value.path, (path) => router.push(path))
       } else {
         stopNotifications()
       }

@@ -1,9 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { FlatList, Pressable, Share, Text, TextInput, View } from 'react-native';
-import { formatTime, type FoundUser } from '../../../web/shared/chat-core';
-import type { GroupMember, GroupMessage, GroupResult, GroupRole, GroupSummary } from '../../../web/shared/group-core';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Platform, Pressable, Share, Text, TextInput, View } from 'react-native';
+import { MAX_TEXT_LENGTH } from '../../../web/shared/crypto';
+import { bubbleStatus, formatClock, formatDayLabel, formatTime, isSameDay, replySnippet, type FoundUser } from '../../../web/shared/chat-core';
+import type { GroupMember, GroupResult, GroupRole, GroupSummary } from '../../../web/shared/group-core';
+import { MAX_PINS } from '../../../web/shared/pin-core';
+import { searchMessages } from '../../../web/shared/search-core';
 import { API_BASE_URL } from '../env';
 import { account, groups, inbox, rpc } from '../lib/core';
+import { openGroupChat, type GroupChatSnapshot, type GroupLine } from '../lib/groupChat';
 import { Button } from '../components/Button';
 import { colors, themed, ui } from '../theme';
 
@@ -12,20 +16,10 @@ interface Props {
   onBack: () => void;
 }
 
-interface Line {
-  id: string;
-  seq: number;
-  mine: boolean;
-  sender: string;
-  text: string;
-  time: string;
-}
-
 const GROUP_ERRORS: Record<string, string> = {
   forbidden: 'Anda tidak punya izin untuk aksi ini',
   not_member: 'Anda bukan anggota grup ini',
   epoch_conflict: 'Kunci grup baru saja berubah, coba lagi',
-  stale_epoch: 'Kunci grup baru saja berubah, coba lagi',
   stale_key: 'Kunci salah satu anggota berubah, coba lagi',
   unavailable: 'Pengguna tidak bisa ditambahkan (diblokir atau tidak aktif)',
   already_member: 'Pengguna sudah menjadi anggota',
@@ -35,6 +29,16 @@ const GROUP_ERRORS: Record<string, string> = {
   rate_limited: 'Terlalu sering, coba lagi nanti',
 };
 
+const REPORT_REASONS = [
+  { value: 'spam', label: 'Spam' },
+  { value: 'abuse', label: 'Pelecehan' },
+  { value: 'scam', label: 'Penipuan' },
+  { value: 'other', label: 'Lainnya' },
+];
+
+const EMPTY: GroupChatSnapshot = { lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, readSeq: 0 };
+const TOP_LOAD_PX = 80;
+
 const explain = (res: GroupResult, fallback: string) => GROUP_ERRORS[res.code ?? ''] ?? fallback;
 
 export const GroupScreen = ({ groupId, onBack }: Props) => {
@@ -42,81 +46,154 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   const [title, setTitle] = useState('Grup');
   const [members, setMembers] = useState<GroupMember[]>([]);
   const [requests, setRequests] = useState<Array<{ user_id: string; username: string; display_name: string }>>([]);
-  const [lines, setLines] = useState<Line[]>([]);
+  const [snap, setSnap] = useState<GroupChatSnapshot>(EMPTY);
   const [draft, setDraft] = useState('');
+  const [replyingTo, setReplyingTo] = useState<GroupLine | null>(null);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
   const [busy, setBusy] = useState(false);
   const [panel, setPanel] = useState(false);
+  const [pinsOpen, setPinsOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [addQuery, setAddQuery] = useState('');
-  const membersRef = useRef<GroupMember[]>([]);
-  const linesRef = useRef<Line[]>([]);
-  membersRef.current = members;
-  linesRef.current = lines;
+  const [reportTarget, setReportTarget] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchPool, setSearchPool] = useState<GroupLine[]>([]);
+  const [flashKey, setFlashKey] = useState('');
+  const listRef = useRef<FlatList<GroupLine>>(null);
+  const groupRef = useRef<GroupSummary | null>(null);
+  const stickRef = useRef(true);
+  groupRef.current = group;
 
   const isAdmin = group?.role === 'owner' || group?.role === 'admin';
   const isOwner = group?.role === 'owner';
 
-  const label = (userId: string | null) => {
-    const m = membersRef.current.find(x => x.user_id === userId);
-    return m ? m.display_name || `@${m.username}` : 'Mantan anggota';
-  };
-
-  const toLine = async (m: GroupMessage): Promise<Line | null> => {
-    const text = await groups.decryptText(m);
-    if (text === null) return null;
-    return {
-      id: m.id,
-      seq: m.seq,
-      mine: m.sender_id === account.me?.id,
-      sender: label(m.sender_id),
-      text,
-      time: formatTime(m.offline_sent_at ?? m.created_at),
-    };
-  };
-
   const loadInfo = useCallback(async () => {
     const current = await groups.getGroup(groupId);
     setGroup(current);
+    groupRef.current = current;
     setTitle((await groups.groupName(current)) ?? 'Grup (kunci tidak tersedia)');
     const list = await groups.getMembers(groupId);
-    membersRef.current = list;
     setMembers(list);
     const admin = current.role === 'owner' || current.role === 'admin';
     setRequests(admin ? await groups.listJoinRequests(groupId) : []);
+    return list;
   }, [groupId]);
 
-  const loadMessages = useCallback(
-    async (afterSeq?: number) => {
-      const rows = await groups.fetchMessages(groupId, { afterSeq, limit: 50 });
-      const ordered = afterSeq === undefined ? [...rows].reverse() : rows;
-      const fresh = (await Promise.all(ordered.map(toLine))).filter((l): l is Line => l !== null);
-      setLines(prev => (afterSeq === undefined ? fresh : [...prev, ...fresh.filter(l => !prev.some(x => x.id === l.id))]));
-      const last = rows.reduce((max, r) => Math.max(max, r.seq), 0);
-      if (last > 0) void rpc('seru24_mark_read', { p_conversation_id: groupId, p_seq: last }).catch(() => undefined);
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [groupId],
+  const chat = useMemo(
+    () =>
+      openGroupChat(groupId, {
+        current: () => groupRef.current?.key_epoch ?? 0,
+        refresh: async () => {
+          await loadInfo();
+          return groupRef.current?.key_epoch ?? 0;
+        },
+      }),
+    [groupId, loadInfo],
   );
 
-  const lastSeq = () => linesRef.current.at(-1)?.seq ?? 0;
+  const scrollToEnd = useCallback(() => setTimeout(() => listRef.current?.scrollToEnd({ animated: false }), 60), []);
 
   useEffect(() => {
+    const stopSnapshot = chat.subscribe(setSnap);
     loadInfo()
-      .then(() => loadMessages())
+      .then(list => chat.setMembers(list))
+      .then(() => chat.init())
+      .then(scrollToEnd)
       .catch(() => setError('Gagal memuat grup'));
     const stop = inbox.onInbox((event, payload) => {
       if (payload.conversation_id !== groupId) return;
-      if (event === 'group_update') void loadInfo().then(() => loadMessages(lastSeq())).catch(() => undefined);
-      else if (event === 'message_new') void loadMessages(lastSeq()).catch(() => undefined);
+      if (event === 'group_update') {
+        void loadInfo().then(list => chat.setMembers(list)).then(() => chat.resync()).catch(() => undefined);
+        return;
+      }
+      void chat.onRealtime(event, payload).then(() => (stickRef.current && event === 'message_new' ? scrollToEnd() : undefined)).catch(() => undefined);
     });
     return () => {
       stop();
+      stopSnapshot();
       groups.resetGroups();
     };
-  }, [groupId, loadInfo, loadMessages]);
+  }, [groupId, chat, loadInfo, scrollToEnd]);
 
+  const send = async () => {
+    const text = draft.trim();
+    if (!text || !groupRef.current) return;
+    setError('');
+    const replyTo = replyingTo?.id ?? null;
+    setDraft('');
+    setReplyingTo(null);
+    stickRef.current = true;
+    const sending = chat.send(text, replyTo);
+    scrollToEnd();
+    await sending;
+    scrollToEnd();
+  };
+
+  const showActions = (line: GroupLine) => {
+    if (!line.id || line.pending || line.deleted) return;
+    const pinned = snap.pinKeys.includes(line.key);
+    const actions = [
+      { text: 'Balas', onPress: () => setReplyingTo(line) },
+      ...(pinned || !snap.pinFull
+        ? [{ text: pinned ? 'Lepas pin' : 'Sematkan', onPress: () => void chat.togglePin(line.key) }]
+        : []),
+      ...(line.mine
+        ? [
+            {
+              text: 'Hapus',
+              style: 'destructive' as const,
+              onPress: () =>
+                Alert.alert('Hapus pesan?', 'Berlaku untuk semua anggota dan tidak bisa dibatalkan.', [
+                  { text: 'Batal', style: 'cancel' },
+                  { text: 'Hapus', style: 'destructive', onPress: () => void chat.remove(line.key).then(ok => (ok ? undefined : setError('Pesan gagal dihapus'))) },
+                ]),
+            },
+          ]
+        : []),
+      { text: 'Tutup', style: 'cancel' as const },
+    ];
+    Alert.alert('Pesan', line.text ? replySnippet(line) : undefined, actions);
+  };
+
+  const confirmClear = () =>
+    Alert.alert('Hapus riwayat grup?', 'Hanya di HP ini. Pesan di server dan di perangkat lain tidak ikut terhapus.', [
+      { text: 'Batal', style: 'cancel' },
+      { text: 'Hapus', style: 'destructive', onPress: () => void chat.clearLocal() },
+    ]);
+
+  // ---- cari dan lompat (hanya di perangkat) ----
+  const searchHits = useMemo(() => (searchOpen ? searchMessages(searchPool, searchQuery) : []), [searchOpen, searchPool, searchQuery]);
+  const openSearch = async () => {
+    setSearchOpen(true);
+    setSearchBusy(true);
+    try {
+      setSearchPool(await chat.buildSearchPool());
+    } finally {
+      setSearchBusy(false);
+    }
+  };
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchPool([]);
+  };
+  const goToMessage = async (key: string) => {
+    closeSearch();
+    setPinsOpen(false);
+    if (!(await chat.ensureLoaded(key))) return;
+    stickRef.current = false;
+    setTimeout(() => {
+      const index = chat.snapshot().lines.findIndex(l => l.key === key);
+      if (index >= 0) listRef.current?.scrollToIndex({ index, viewPosition: 0.5, animated: true });
+      setFlashKey(key);
+      setTimeout(() => setFlashKey(current => (current === key ? '' : current)), 1800);
+    }, 80);
+  };
+
+  // ---- pengelolaan grup ----
   const run = async (action: () => Promise<GroupResult>, fallback: string, done = '') => {
     setError('');
     setInfo('');
@@ -125,7 +202,7 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
       const res = await action();
       if (res.ok) {
         setInfo(done);
-        await loadInfo();
+        await loadInfo().then(list => chat.setMembers(list));
       } else {
         setError(explain(res, fallback));
       }
@@ -133,36 +210,6 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     } catch (e) {
       setError(e instanceof Error ? e.message : fallback);
       return false;
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const send = async () => {
-    const text = draft.trim();
-    if (!text || !group) return;
-    setError('');
-    setBusy(true);
-    try {
-      let epoch = group.key_epoch;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const params = await groups.encryptText(groupId, epoch, text);
-        const res = await rpc<GroupResult>('seru24_send_group_message', params);
-        if (res.ok) {
-          setDraft('');
-          await loadMessages(lastSeq());
-          return;
-        }
-        if (res.code !== 'stale_epoch') {
-          setError(explain(res, 'Pesan gagal terkirim'));
-          return;
-        }
-        // epoch berubah saat mengetik: ambil epoch terbaru lalu coba sekali lagi
-        epoch = (await groups.getGroup(groupId)).key_epoch;
-      }
-      setError(explain({ ok: false, code: 'stale_epoch' }, 'Pesan gagal terkirim'));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Pesan gagal terkirim');
     } finally {
       setBusy(false);
     }
@@ -181,11 +228,8 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
 
   const shareInvite = async () => {
     const res = await groups.createInvite(groupId, { expiresInSeconds: 86400, maxUses: 20 });
-    if (res.ok && res.invite) {
-      await Share.share({ message: `${API_BASE_URL}/grup/gabung#${res.invite.token}` }).catch(() => undefined);
-    } else {
-      setError(explain(res, 'Gagal membuat link'));
-    }
+    if (res.ok && res.invite) await Share.share({ message: `${API_BASE_URL}/grup/gabung#${res.invite.token}` }).catch(() => undefined);
+    else setError(explain(res, 'Gagal membuat link'));
   };
 
   const rename = async () => {
@@ -193,9 +237,8 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
   };
 
   const decide = async (userId: string, approve: boolean) => {
-    if (approve) {
-      await run(() => groups.addMember(groupId, userId), 'Gagal menyetujui', 'Anggota disetujui');
-    } else {
+    if (approve) await run(() => groups.addMember(groupId, userId), 'Gagal menyetujui', 'Anggota disetujui');
+    else {
       await groups.rejectJoin(groupId, userId);
       await loadInfo();
     }
@@ -205,77 +248,149 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
     if (await run(() => groups.leave(groupId), 'Gagal keluar dari grup')) onBack();
   };
 
+  const report = async (reason: string) => {
+    const res = await rpc<{ ok: boolean }>('seru24_report_user', { p_target: reportTarget, p_reason: reason }).catch(() => ({ ok: false }));
+    setInfo(res.ok ? 'Laporan terkirim' : '');
+    setError(res.ok ? '' : 'Laporan gagal dikirim');
+    if (res.ok) setReportTarget('');
+  };
+
   const memberActions = (m: GroupMember) => {
-    if (m.user_id === account.me?.id || m.role === 'owner') return null;
+    if (m.user_id === account.me?.id) return null;
     const role: GroupRole = m.role === 'admin' ? 'member' : 'admin';
     return (
-      <View style={[ui.row, { flexWrap: 'wrap' }]}>
-        {isOwner ? <Button label={m.role === 'admin' ? 'Cabut admin' : 'Jadikan admin'} variant="plain" busy={busy} onPress={() => void run(() => groups.setRole(groupId, m.user_id, role), 'Gagal mengubah peran', 'Peran diubah')} /> : null}
-        {isOwner ? <Button label="Pindah pemilik" variant="plain" busy={busy} onPress={() => void run(() => groups.setRole(groupId, m.user_id, 'owner'), 'Gagal memindahkan pemilik', 'Kepemilikan dipindahkan')} /> : null}
-        {isAdmin && (isOwner || m.role === 'member') ? <Button label="Keluarkan" variant="danger" busy={busy} onPress={() => void run(() => groups.removeMember(groupId, m.user_id), 'Gagal mengeluarkan anggota', 'Anggota dikeluarkan dan kunci diganti')} /> : null}
+      <View style={[ui.row, styles.wrap]}>
+        {m.role !== 'owner' && isOwner ? <Button label={m.role === 'admin' ? 'Cabut admin' : 'Jadikan admin'} variant="plain" busy={busy} onPress={() => void run(() => groups.setRole(groupId, m.user_id, role), 'Gagal mengubah peran', 'Peran diubah')} /> : null}
+        {m.role !== 'owner' && isOwner ? <Button label="Pindah pemilik" variant="plain" busy={busy} onPress={() => void run(() => groups.setRole(groupId, m.user_id, 'owner'), 'Gagal memindahkan pemilik', 'Kepemilikan dipindahkan')} /> : null}
+        {m.role !== 'owner' && isAdmin && (isOwner || m.role === 'member') ? <Button label="Keluarkan" variant="danger" busy={busy} onPress={() => void run(() => groups.removeMember(groupId, m.user_id), 'Gagal mengeluarkan anggota', 'Anggota dikeluarkan dan kunci diganti')} /> : null}
+        <Button label="Laporkan" variant="plain" onPress={() => setReportTarget(reportTarget === m.user_id ? '' : m.user_id)} />
       </View>
     );
   };
 
+  // ---- tampilan pesan ----
+  const lines = snap.lines;
+  const showDay = (index: number) => {
+    const current = lines[index];
+    const previous = lines[index - 1];
+    return Boolean(current && !(previous && isSameDay(previous.createdAt, current.createdAt)));
+  };
+  const isTight = (index: number) => {
+    const current = lines[index];
+    const previous = lines[index - 1];
+    return Boolean(current && previous && current.senderId === previous.senderId && isSameDay(previous.createdAt, current.createdAt));
+  };
+  const statusText = (l: GroupLine) => {
+    // ✓✓ bila semua anggota yang mengizinkan tanda baca sudah membaca
+    const status = bubbleStatus(l, snap.readSeq);
+    return l.pending || l.failed ? status.text : `${formatClock(l.createdAt)}${status.ticks ? ` ${status.ticks}` : ''}`;
+  };
+
   return (
-    <View style={[ui.screen, { padding: 16, gap: 10 }]}>
+    <KeyboardAvoidingView style={[ui.screen, styles.screen]} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <View style={[ui.row, { justifyContent: 'space-between' }]}>
-        <View style={[ui.row, { flex: 1 }]}>
+        <View style={[ui.row, styles.grow]}>
           <Pressable accessibilityRole="button" accessibilityLabel="Kembali" onPress={onBack}>
-            <Text style={{ fontSize: 24, color: colors.text }}>←</Text>
+            <Text style={styles.back}>←</Text>
           </Pressable>
-          <Text numberOfLines={1} style={[styles.title, { flex: 1 }]}>{title}</Text>
+          <Text numberOfLines={1} style={[styles.title, styles.grow]}>{title}</Text>
         </View>
+        <Button label={searchOpen ? 'Tutup' : 'Cari'} variant="plain" onPress={() => (searchOpen ? closeSearch() : void openSearch())} />
         <Button label={panel ? 'Tutup' : 'Info'} variant="plain" onPress={() => setPanel(v => !v)} />
       </View>
 
+      {snap.pins.length ? (
+        <View style={ui.card}>
+          <Pressable accessibilityRole="button" onPress={() => setPinsOpen(v => !v)} style={ui.row}>
+            <Text style={[styles.grow, { color: colors.text }]} numberOfLines={1}>📌 {replySnippet(snap.pins[0])}</Text>
+            <Text style={ui.muted}>{snap.pins.length}/{MAX_PINS}</Text>
+          </Pressable>
+          {pinsOpen
+            ? snap.pins.map(p => (
+                <View key={p.key} style={ui.row}>
+                  <Pressable style={styles.grow} onPress={() => void goToMessage(p.key)}>
+                    <Text style={ui.muted}>{formatTime(p.createdAt)}</Text>
+                    <Text style={{ color: colors.text }} numberOfLines={2}>{replySnippet(p)}</Text>
+                  </Pressable>
+                  <Button label="Lepas" variant="plain" onPress={() => void chat.togglePin(p.key)} />
+                </View>
+              ))
+            : null}
+        </View>
+      ) : null}
+
+      {searchOpen ? (
+        <View style={ui.card}>
+          <TextInput style={ui.input} value={searchQuery} onChangeText={setSearchQuery} placeholder="Cari di grup ini" placeholderTextColor={colors.muted} autoFocus accessibilityLabel="Cari pesan" />
+          <Text style={ui.muted}>Pencarian hanya di HP ini; tidak memakai server.</Text>
+          {searchBusy ? <Text style={ui.muted}>Menyiapkan pesan…</Text> : null}
+          {!searchBusy && searchQuery.trim() && searchHits.length === 0 ? <Text style={ui.muted}>Tidak ada pesan yang cocok.</Text> : null}
+          {searchHits.slice(0, 20).map(hit => (
+            <Pressable key={hit.key} onPress={() => void goToMessage(hit.key)} style={styles.hit}>
+              <Text style={ui.muted}>{formatTime(hit.createdAt)}</Text>
+              <Text style={{ color: colors.text }} numberOfLines={2}>
+                {hit.before}
+                <Text style={styles.mark}>{hit.match}</Text>
+                {hit.after}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+
       {panel && group ? (
-        <View style={[ui.card, { maxHeight: '60%' }]}>
+        <View style={[ui.card, styles.panel]}>
           <FlatList
             data={members}
             keyExtractor={m => m.user_id}
             ListHeaderComponent={
-              <View style={{ gap: 8, paddingBottom: 8 }}>
-                {group.rotation_needed && isAdmin ? (
-                  <Text style={ui.notice}>Ada anggota yang keluar. Ganti kunci grup agar ia tidak bisa membaca pesan baru.</Text>
-                ) : null}
-                <Text style={{ color: colors.text, fontWeight: '600' }}>{group.member_count} anggota</Text>
+              <View style={styles.gap}>
+                {group.rotation_needed && isAdmin ? <Text style={ui.notice}>Ada anggota yang keluar. Ganti kunci grup agar ia tidak bisa membaca pesan baru.</Text> : null}
+                <Text style={styles.strong}>{group.member_count} anggota</Text>
               </View>
             }
             renderItem={({ item }) => (
-              <View style={{ gap: 6, paddingVertical: 6 }}>
+              <View style={styles.member}>
                 <Text style={{ color: colors.text }}>
                   {item.display_name || `@${item.username}`} <Text style={ui.muted}>@{item.username} · {item.role}</Text>
                 </Text>
                 {memberActions(item)}
+                {reportTarget === item.user_id ? (
+                  <View style={[ui.row, styles.wrap]}>
+                    {REPORT_REASONS.map(r => (
+                      <Button key={r.value} label={r.label} variant="plain" onPress={() => void report(r.value)} />
+                    ))}
+                  </View>
+                ) : null}
               </View>
             )}
             ListFooterComponent={
-              <View style={{ gap: 8, paddingTop: 8 }}>
+              <View style={styles.gap}>
                 {isAdmin ? (
                   <>
                     <View style={ui.row}>
-                      <TextInput style={[ui.input, { flex: 1 }]} value={addQuery} onChangeText={setAddQuery} placeholder="Tambah lewat username" placeholderTextColor={colors.muted} autoCapitalize="none" autoCorrect={false} maxLength={31} />
+                      <TextInput style={[ui.input, styles.grow]} value={addQuery} onChangeText={setAddQuery} placeholder="Tambah lewat username" placeholderTextColor={colors.muted} autoCapitalize="none" autoCorrect={false} maxLength={31} />
                       <Button label="Tambah" variant="plain" busy={busy} onPress={addByUsername} />
                     </View>
                     <View style={ui.row}>
-                      <TextInput style={[ui.input, { flex: 1 }]} value={newName} onChangeText={setNewName} placeholder="Ganti nama grup" placeholderTextColor={colors.muted} maxLength={100} />
+                      <TextInput style={[ui.input, styles.grow]} value={newName} onChangeText={setNewName} placeholder="Ganti nama grup" placeholderTextColor={colors.muted} maxLength={100} />
                       <Button label="Ganti" variant="plain" busy={busy} disabled={!newName.trim()} onPress={rename} />
                     </View>
-                    <View style={[ui.row, { flexWrap: 'wrap' }]}>
+                    <View style={[ui.row, styles.wrap]}>
                       <Button label="Bagikan link undangan" variant="plain" busy={busy} onPress={() => void shareInvite()} />
                       <Button label="Ganti kunci grup" variant="plain" busy={busy} onPress={() => void run(() => groups.rotateKey(groupId), 'Gagal merotasi kunci', 'Kunci grup diganti')} />
                     </View>
-                    {requests.length ? <Text style={{ color: colors.text, fontWeight: '600' }}>Permintaan bergabung</Text> : null}
+                    {requests.length ? <Text style={styles.strong}>Permintaan bergabung</Text> : null}
                     {requests.map(r => (
-                      <View key={r.user_id} style={[ui.row, { justifyContent: 'space-between' }]}>
-                        <Text style={{ color: colors.text, flex: 1 }} numberOfLines={1}>{r.display_name || `@${r.username}`}</Text>
+                      <View key={r.user_id} style={ui.row}>
+                        <Text style={[styles.grow, { color: colors.text }]} numberOfLines={1}>{r.display_name || `@${r.username}`}</Text>
                         <Button label="Setujui" busy={busy} onPress={() => void decide(r.user_id, true)} />
                         <Button label="Tolak" variant="plain" busy={busy} onPress={() => void decide(r.user_id, false)} />
                       </View>
                     ))}
                   </>
                 ) : null}
+                <Button label="Hapus riwayat grup di HP ini" variant="danger" onPress={confirmClear} />
                 <Button label="Keluar dari grup" variant="danger" busy={busy} onPress={() => void leave()} />
               </View>
             }
@@ -284,44 +399,102 @@ export const GroupScreen = ({ groupId, onBack }: Props) => {
       ) : null}
 
       <FlatList
-        style={{ flex: 1 }}
+        ref={listRef}
+        style={styles.grow}
         data={lines}
-        keyExtractor={l => l.id}
-        ListEmptyComponent={<Text style={[ui.muted, { textAlign: 'center', paddingVertical: 24 }]}>Belum ada pesan.</Text>}
-        renderItem={({ item }) => (
-          <View style={[styles.bubble, item.mine ? styles.mine : null]}>
-            {!item.mine ? <Text style={styles.who}>{item.sender}</Text> : null}
-            <Text style={{ color: colors.text }}>{item.text}</Text>
-            <Text style={styles.time}>{item.time}</Text>
-          </View>
-        )}
+        keyExtractor={l => l.key}
+        extraData={flashKey}
+        maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+        onScroll={e => {
+          const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+          stickRef.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 160;
+          if (contentOffset.y < TOP_LOAD_PX && snap.hasOlder && !snap.loadingOlder) void chat.loadOlder();
+        }}
+        scrollEventThrottle={100}
+        onScrollToIndexFailed={() => undefined}
+        ListHeaderComponent={
+          snap.loadingOlder ? (
+            <ActivityIndicator style={styles.older} color={colors.accent} />
+          ) : snap.hasOlder ? (
+            <Pressable accessibilityRole="button" onPress={() => void chat.loadOlder()} style={styles.older}>
+              <Text style={ui.link}>Muat pesan lama</Text>
+            </Pressable>
+          ) : undefined
+        }
+        ListEmptyComponent={snap.ready ? <Text style={[ui.muted, styles.empty]}>Belum ada pesan.</Text> : undefined}
+        renderItem={({ item, index }) => {
+          const quote = item.replyTo && !item.deleted ? chat.quote(item) : null;
+          return (
+            <View>
+              {showDay(index) ? <Text style={styles.day}>{formatDayLabel(item.createdAt)}</Text> : null}
+              <Pressable
+                onLongPress={() => showActions(item)}
+                style={[styles.bubble, item.mine ? styles.mine : null, item.failed ? styles.failed : null, isTight(index) ? styles.tight : null, flashKey === item.key ? styles.flash : null]}>
+                {!item.mine && !isTight(index) ? <Text style={styles.who}>{item.sender}</Text> : null}
+                {quote ? (
+                  <View style={styles.quote}>
+                    {quote.who ? <Text style={styles.quoteWho}>{quote.who}</Text> : null}
+                    <Text style={ui.muted} numberOfLines={2}>{quote.snippet}</Text>
+                  </View>
+                ) : null}
+                {item.deleted ? <Text style={ui.muted}>Pesan dihapus</Text> : item.text === null ? <Text style={ui.muted}>Pesan tidak dapat dibuka</Text> : <Text style={{ color: colors.text }}>{item.text}</Text>}
+                <Text style={[styles.time, item.failed ? { color: colors.danger } : null]}>
+                  {snap.pinKeys.includes(item.key) ? '📌 ' : ''}
+                  {statusText(item)}
+                </Text>
+              </Pressable>
+            </View>
+          );
+        }}
       />
 
       {info ? <Text style={ui.muted}>{info}</Text> : null}
       {error ? <Text style={ui.error}>{error}</Text> : null}
+      {replyingTo ? (
+        <View style={[ui.row, styles.replying]}>
+          <View style={styles.grow}>
+            <Text style={styles.quoteWho}>Membalas {replyingTo.mine ? 'diri sendiri' : replyingTo.sender}</Text>
+            <Text style={ui.muted} numberOfLines={1}>{replySnippet(replyingTo)}</Text>
+          </View>
+          <Button label="Batal" variant="plain" onPress={() => setReplyingTo(null)} />
+        </View>
+      ) : null}
       <View style={ui.row}>
         <TextInput
-          style={[ui.input, { flex: 1 }]}
+          style={[ui.input, styles.grow]}
           value={draft}
           onChangeText={setDraft}
           placeholder="Tulis pesan"
           placeholderTextColor={colors.muted}
-          maxLength={4000}
+          maxLength={MAX_TEXT_LENGTH}
           multiline
           accessibilityLabel="Pesan"
         />
-        <Button label="Kirim" onPress={send} busy={busy} disabled={!draft.trim()} />
+        <Button label="Kirim" onPress={() => void send()} disabled={!draft.trim()} />
       </View>
-    </View>
+    </KeyboardAvoidingView>
   );
 };
 
 const styles = themed(() => ({
+  screen: { padding: 16, gap: 10 },
+  grow: { flex: 1 },
+  wrap: { flexWrap: 'wrap' },
+  gap: { gap: 8, paddingVertical: 8 },
+  panel: { maxHeight: '55%' },
+  back: { fontSize: 24, color: colors.text },
   title: { fontSize: 20, fontWeight: '700', color: colors.text, letterSpacing: -0.4 },
+  strong: { color: colors.text, fontWeight: '600' },
+  member: { gap: 6, paddingVertical: 6 },
+  hit: { paddingVertical: 6, gap: 2 },
+  mark: { backgroundColor: `${colors.accent}44`, color: colors.text },
+  older: { alignSelf: 'center', paddingVertical: 10 },
+  empty: { textAlign: 'center', paddingVertical: 24 },
+  day: { alignSelf: 'center', marginVertical: 8, fontSize: 12, color: colors.muted },
   bubble: {
     alignSelf: 'flex-start',
-    maxWidth: '80%',
-    gap: 2,
+    maxWidth: '82%',
+    gap: 3,
     marginVertical: 3,
     paddingVertical: 8,
     paddingHorizontal: 12,
@@ -331,6 +504,12 @@ const styles = themed(() => ({
     borderColor: colors.border,
   },
   mine: { alignSelf: 'flex-end', backgroundColor: `${colors.accent}22` },
+  failed: { borderColor: colors.danger },
+  tight: { marginTop: -2 },
+  flash: { borderColor: colors.accent, borderWidth: 2 },
   who: { fontSize: 12, fontWeight: '700', color: colors.accent },
+  quote: { gap: 1, paddingLeft: 8, borderLeftWidth: 3, borderLeftColor: colors.accent },
+  quoteWho: { fontSize: 12, fontWeight: '700', color: colors.accent },
   time: { fontSize: 11, color: colors.muted, alignSelf: 'flex-end' },
+  replying: { padding: 8, borderRadius: 12, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
 }));

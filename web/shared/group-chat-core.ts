@@ -1,0 +1,479 @@
+// Pengendali percakapan grup yang dipakai bersama web dan mobile: cache lokal, muat pesan lama, sinkron, kirim,
+// balas, hapus, pin, dan pencarian. Layar (Vue / React Native) hanya menampilkan snapshot dan memanggil fungsi di sini.
+// Pesan di server dan cache lokal tetap berupa ciphertext; teks hanya didekripsi di memori klien
+// (OWASP ASVS V8.3, V6.4). Pola mengikuti halaman chat 1-ke-1 (pages/chats/[id].vue).
+
+import {
+  CHAT_PAGE_SIZE,
+  SEND_ERRORS,
+  changedMessages,
+  compareBubbles,
+  markMessageDeleted,
+  mergeCachedMessages,
+  messageTime,
+  mergePagedBubbles,
+  oldestPersistedSeq,
+  replySnippet,
+  sliceMessagesPage,
+} from './chat-core'
+import { randomId } from './crypto'
+import type { GroupMessage, GroupResult } from './group-core'
+import { MAX_PINS, addPin, canPin, parsePins, pinsNewestFirst, pinsStorageKey, prunePins, removePin } from './pin-core'
+
+export interface GroupLine {
+  /** client_msg_id; dipakai juga sebagai penanda pin. */
+  key: string
+  id: string | null
+  seq: number
+  senderId: string | null
+  mine: boolean
+  sender: string
+  text: string | null
+  createdAt: string
+  /** Dikirim saat offline (waktu kirim direvisi). */
+  revised: boolean
+  deleted: boolean
+  pending: boolean
+  failed: string
+  replyTo: string | null
+}
+
+export interface GroupChatSnapshot {
+  lines: GroupLine[]
+  pins: GroupLine[]
+  pinKeys: string[]
+  pinFull: boolean
+  hasOlder: boolean
+  loadingOlder: boolean
+  /** true setelah cache dan server selesai dimuat. */
+  ready: boolean
+  /** Pesan dengan seq sampai nilai ini sudah dibaca SEMUA anggota yang mengizinkan tanda baca (0 = belum ada). */
+  readSeq: number
+}
+
+/** Penyimpanan lokal terenkripsi per percakapan (web: IndexedDB, mobile: SQLite). */
+export interface GroupChatStore {
+  load: () => Promise<{ messages: GroupMessage[]; deletedIds: Set<string>; clearedUpToSeq: number }>
+  save: (messages: GroupMessage[]) => Promise<void>
+  clear: (upToSeq: number) => Promise<void>
+}
+
+export interface GroupChatDeps {
+  conversationId: string
+  myId: () => string | undefined
+  groups: {
+    encryptText: (conversationId: string, keyEpoch: number, text: string, clientMsgId?: string) => Promise<Record<string, unknown> & {
+      p_client_msg_id: string
+      p_ciphertext: string
+      p_nonce: string
+      p_sender_key_version: number
+      p_key_epoch: number
+    }>
+    decryptText: (message: GroupMessage) => Promise<string | null>
+    fetchMessages: (conversationId: string, opts?: { afterSeq?: number; beforeSeq?: number; limit?: number }) => Promise<GroupMessage[]>
+  }
+  rpc: <T>(fn: string, args?: Record<string, unknown>) => Promise<T>
+  store: GroupChatStore
+  /** Penyimpanan kecil untuk penanda pin (web: localStorage, mobile: secure storage). */
+  kv: { get: (key: string) => Promise<string | null>; set: (key: string, value: string) => Promise<void> }
+  /** Epoch group key aktif menurut layar, dan cara memperbaruinya dari server (saat server menolak dengan stale_epoch). */
+  epoch: () => number
+  refreshEpoch: () => Promise<number>
+  /** Beri tahu server agar mengirim push ke anggota (best-effort). */
+  notifySent?: (conversationId: string, messageId: string) => void
+  /** Awalan kunci penyimpanan pin; web memakai "seru24:" agar seragam dengan chat 1-ke-1. */
+  pinKeyPrefix?: string
+}
+
+interface SendResult extends GroupResult {
+  id?: string
+  seq?: number
+  created_at?: string
+  offline_sent_at?: string | null
+}
+
+export const GROUP_SEND_ERRORS: Record<string, string> = {
+  ...SEND_ERRORS,
+  not_member: 'Anda bukan anggota grup ini.',
+  stale_epoch: 'Kunci grup baru saja berubah. Coba kirim lagi.',
+  invalid_reply: 'Pesan yang dibalas tidak ditemukan.',
+  invalid_input: 'Pesan tidak valid.',
+}
+
+const MAX_JUMP_MESSAGES = 1000
+const SEARCH_BATCH = 200
+
+export const createGroupChat = (deps: GroupChatDeps) => {
+  const { conversationId } = deps
+  let all: GroupMessage[] = []
+  let deletedIds = new Set<string>()
+  let clearedUpToSeq = 0
+  let lines: GroupLine[] = []
+  let pinLines: GroupLine[] = []
+  let pins: string[] = []
+  let hasOlder = false
+  let loadingOlder = false
+  let serverExhausted = false
+  let ready = false
+  let readSeq = 0
+  let pinsReady = false
+  let labels = new Map<string, string>()
+  const listeners = new Set<(snapshot: GroupChatSnapshot) => void>()
+
+  const snapshot = (): GroupChatSnapshot => ({
+    lines: [...lines],
+    pins: [...pinLines],
+    pinKeys: [...pins],
+    pinFull: !canPin(pins),
+    hasOlder,
+    loadingOlder,
+    ready,
+    readSeq,
+  })
+  const emit = () => {
+    const current = snapshot()
+    for (const listener of listeners) listener(current)
+  }
+  const subscribe = (listener: (snapshot: GroupChatSnapshot) => void) => {
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }
+
+  const pinStorageKey = () => `${deps.pinKeyPrefix ?? ''}${pinsStorageKey(deps.myId() ?? '', conversationId)}`
+  const live = (m: GroupMessage) => !deletedIds.has(m.client_msg_id) && m.seq > clearedUpToSeq
+
+  const toLine = async (m: GroupMessage): Promise<GroupLine> => ({
+    key: m.client_msg_id,
+    id: m.id,
+    seq: m.seq,
+    senderId: m.sender_id,
+    mine: m.sender_id === deps.myId(),
+    sender: (m.sender_id && labels.get(m.sender_id)) || 'Mantan anggota',
+    text: await deps.groups.decryptText(m),
+    createdAt: messageTime(m),
+    revised: Boolean(m.offline_sent_at),
+    deleted: Boolean(m.deleted_at),
+    pending: false,
+    failed: '',
+    replyTo: m.reply_to,
+  })
+
+  /** Nama pengirim pada gelembung; dipanggil ulang saat daftar anggota berubah. */
+  const setMembers = async (members: Array<{ user_id: string; username: string; display_name: string }>) => {
+    labels = new Map(members.map((m) => [m.user_id, m.display_name || `@${m.username}`]))
+    lines = await Promise.all(
+      lines.map(async (l) => (l.senderId ? { ...l, sender: labels.get(l.senderId) ?? l.sender } : l)),
+    )
+    await rebuildPins()
+    emit()
+  }
+
+  const savePins = async () => {
+    await deps.kv.set(pinStorageKey(), JSON.stringify(pins)).catch(() => undefined)
+  }
+
+  const rebuildPins = async () => {
+    const byKey = new Map(all.map((m) => [m.client_msg_id, m]))
+    const rows = pinsNewestFirst(pins).flatMap((key) => byKey.get(key) ?? [])
+    pinLines = await Promise.all(rows.map(toLine))
+  }
+
+  /** Pin yang pesannya sudah tidak ada dibuang, tapi hanya setelah cache dan server selesai dimuat. */
+  const prune = async () => {
+    if (!pinsReady) return
+    const liveKeys = new Set(all.filter((m) => !m.deleted_at && live(m)).map((m) => m.client_msg_id))
+    const kept = prunePins(pins, liveKeys)
+    if (kept.length !== pins.length) {
+      pins = kept
+      await savePins()
+    }
+  }
+
+  const togglePin = async (key: string) => {
+    pins = pins.includes(key) ? removePin(pins, key) : addPin(pins, key)
+    await savePins()
+    await rebuildPins()
+    emit()
+  }
+
+  const fetchPage = (beforeSeq?: number) => deps.groups.fetchMessages(conversationId, { beforeSeq, limit: CHAT_PAGE_SIZE })
+
+  const persist = async (rows: GroupMessage[]) => {
+    if (rows.length > 0) await deps.store.save(rows).catch(() => undefined)
+  }
+
+  const markRead = () => {
+    const seq = lines.reduce((max, l) => (l.pending ? max : Math.max(max, l.seq)), 0)
+    if (seq > 0) deps.rpc('seru24_mark_read', { p_conversation_id: conversationId, p_seq: seq }).catch(() => undefined)
+  }
+
+  /** Muat cache lokal lebih dulu (tampil seketika), lalu halaman terbaru dari server. */
+  const init = async () => {
+    const firstPage = fetchPage().then((rows) => ({ rows }), (cause: unknown) => ({ cause }))
+    const [stored, savedPins] = await Promise.all([
+      deps.store.load().catch(() => ({ messages: [] as GroupMessage[], deletedIds: new Set<string>(), clearedUpToSeq: 0 })),
+      deps.kv.get(pinStorageKey()).catch(() => null),
+    ])
+    deletedIds = stored.deletedIds
+    clearedUpToSeq = stored.clearedUpToSeq
+    all = stored.messages
+    pins = parsePins(savedPins)
+
+    if (all.length > 0) {
+      const slice = sliceMessagesPage(all, null, CHAT_PAGE_SIZE)
+      lines = await Promise.all(slice.rows.map(toLine))
+      hasOlder = slice.hasOlder
+      emit()
+    }
+
+    try {
+      const first = await firstPage
+      if ('cause' in first) throw first.cause
+      serverExhausted = first.rows.length < CHAT_PAGE_SIZE
+      all = mergeCachedMessages(all, first.rows, deletedIds, clearedUpToSeq)
+      await persist(first.rows)
+      const latest = sliceMessagesPage(all, null, CHAT_PAGE_SIZE)
+      hasOlder = latest.hasOlder || !serverExhausted
+      lines = await Promise.all(latest.rows.map(toLine))
+      markRead()
+      void refreshReads()
+    } catch (error) {
+      if (all.length === 0) throw error instanceof Error ? error : new Error('Gagal memuat pesan')
+    } finally {
+      pinsReady = true
+      await prune()
+      await rebuildPins()
+      ready = true
+      emit()
+    }
+  }
+
+  const loadOlder = async () => {
+    if (!hasOlder || loadingOlder) return
+    const beforeSeq = oldestPersistedSeq(lines)
+    if (beforeSeq === null) {
+      hasOlder = false
+      emit()
+      return
+    }
+    loadingOlder = true
+    emit()
+    try {
+      if (!serverExhausted) {
+        const rows = await fetchPage(beforeSeq).catch(() => null)
+        if (rows) {
+          if (rows.length < CHAT_PAGE_SIZE) serverExhausted = true
+          all = mergeCachedMessages(all, rows, deletedIds, clearedUpToSeq)
+          await persist(rows)
+        }
+      }
+      const page = sliceMessagesPage(all, beforeSeq, CHAT_PAGE_SIZE)
+      const older = await Promise.all(page.rows.map(toLine))
+      hasOlder = page.hasOlder || !serverExhausted
+      lines = mergePagedBubbles(older, lines)
+    } finally {
+      loadingOlder = false
+      emit()
+    }
+  }
+
+  const upsert = async (message: GroupMessage) => {
+    if (!live(message)) return
+    all = mergeCachedMessages(all, [message], deletedIds, clearedUpToSeq)
+    await persist([message])
+    const line = await toLine(message)
+    const index = lines.findIndex((l) => l.key === line.key)
+    if (index >= 0) lines[index] = line
+    else lines.push(line)
+    lines.sort(compareBubbles)
+    await rebuildPins()
+    emit()
+  }
+
+  /**
+   * Status baca anggota lain. Centang dua baru muncul bila semua anggota yang mengizinkan tanda baca sudah membaca
+   * (nilai terkecil mereka), seperti chat grup pada umumnya. Gagal/offline: nilai lama dipertahankan.
+   */
+  const refreshReads = async () => {
+    const rows = await deps.rpc<Array<{ user_id: string; last_read_seq: number }> | null>(
+      'seru24_group_read_seqs',
+      { p_conversation_id: conversationId },
+    ).catch(() => null)
+    if (!rows) return
+    const next = rows.length === 0 ? 0 : Math.min(...rows.map((r) => Number(r.last_read_seq) || 0))
+    readSeq = Math.max(readSeq, next)
+    emit()
+  }
+
+  /** Siaran realtime (message_new / message_update / read) dari channel pengguna. */
+  const onRealtime = async (event: string, payload: Record<string, unknown>) => {
+    if (payload.conversation_id !== conversationId) return
+    if (event === 'read') {
+      await refreshReads()
+      return
+    }
+    if (event !== 'message_new' && event !== 'message_update') return
+    await upsert(payload as unknown as GroupMessage)
+    if (event === 'message_new' && payload.sender_id !== deps.myId()) markRead()
+  }
+
+  /** Susul pesan baru/diedit/dihapus yang terlewat (tab tertidur, koneksi putus). */
+  const resync = async () => {
+    const rows = await fetchPage()
+    const changed = changedMessages(all, rows)
+    for (const row of changed) await upsert(row)
+    if (changed.some((row) => row.sender_id !== deps.myId())) markRead()
+    await refreshReads()
+  }
+
+  const pendingLine = (text: string, replyTo: string | null): GroupLine => ({
+    key: `local-${randomId()}`,
+    id: null,
+    seq: 0,
+    senderId: deps.myId() ?? null,
+    mine: true,
+    sender: 'Anda',
+    text,
+    createdAt: new Date().toISOString(),
+    revised: false,
+    deleted: false,
+    pending: true,
+    failed: '',
+    replyTo,
+  })
+
+  const deliver = async (line: GroupLine, text: string, retry: boolean): Promise<void> => {
+    const params = { ...(await deps.groups.encryptText(conversationId, deps.epoch(), text)), p_reply_to: line.replyTo }
+    line.key = params.p_client_msg_id
+    const result = await deps.rpc<SendResult>('seru24_send_group_message', params)
+    if (result.ok) {
+      line.id = result.id ?? null
+      line.seq = result.seq ?? line.seq
+      line.createdAt = result.created_at ?? line.createdAt
+      line.pending = false
+      const cached: GroupMessage = {
+        id: result.id ?? params.p_client_msg_id,
+        conversation_id: conversationId,
+        sender_id: deps.myId() ?? null,
+        seq: line.seq,
+        client_msg_id: params.p_client_msg_id,
+        kind: 'text',
+        ciphertext: params.p_ciphertext,
+        nonce: params.p_nonce,
+        sender_key_version: params.p_sender_key_version,
+        key_epoch: params.p_key_epoch,
+        reply_to: line.replyTo,
+        created_at: line.createdAt,
+        edited_at: null,
+        deleted_at: null,
+        expires_at: null,
+      }
+      all = mergeCachedMessages(all, [cached], deletedIds, clearedUpToSeq)
+      await persist([cached])
+      if (result.id && result.code !== 'duplicate') deps.notifySent?.(conversationId, result.id)
+      return
+    }
+    if ((result.code === 'stale_epoch' || result.code === 'stale_key') && !retry) {
+      await deps.refreshEpoch()
+      return deliver(line, text, true)
+    }
+    line.pending = false
+    line.failed = GROUP_SEND_ERRORS[result.code ?? ''] ?? 'Pesan gagal dikirim'
+  }
+
+  /** Kirim teks. Gelembung "mengirim…" tampil seketika; gagal ditandai di gelembungnya, tidak melempar error. */
+  const send = async (text: string, replyTo: string | null = null) => {
+    const clean = text.trim()
+    if (!clean) return
+    const line = pendingLine(clean, replyTo)
+    lines.push(line)
+    emit()
+    try {
+      await deliver(line, clean, false)
+    } catch (error) {
+      line.pending = false
+      line.failed = error instanceof Error && error.message ? error.message : 'Pesan gagal dikirim'
+    }
+    lines = [...lines]
+    emit()
+  }
+
+  /** Hapus pesan sendiri untuk semua anggota. Cache lokal disamakan agar ciphertext tidak tertinggal. */
+  const remove = async (key: string): Promise<boolean> => {
+    const line = lines.find((l) => l.key === key)
+    if (!line?.id) return false
+    const ok = await deps.rpc<boolean>('seru24_delete_message', { p_message_id: line.id }).catch(() => false)
+    if (!ok) return false
+    const cached = all.find((m) => m.client_msg_id === key)
+    if (cached) await upsert(markMessageDeleted(cached))
+    else {
+      line.deleted = true
+      line.text = null
+      emit()
+    }
+    return true
+  }
+
+  const quote = (line: GroupLine) => {
+    const target = line.replyTo ? lines.find((l) => l.id === line.replyTo) : undefined
+    return { who: !target ? '' : target.mine ? 'Anda' : target.sender, snippet: replySnippet(target) }
+  }
+
+  /** Dekripsi seluruh pesan di perangkat sekali per sesi pencarian (hanya di memori). */
+  const buildSearchPool = async (): Promise<GroupLine[]> => {
+    const rows = all.filter(live)
+    const out: GroupLine[] = []
+    for (let i = 0; i < rows.length; i += SEARCH_BATCH) {
+      out.push(...(await Promise.all(rows.slice(i, i + SEARCH_BATCH).map(toLine))))
+    }
+    return out
+  }
+
+  /** Pastikan pesan ada di layar (muat dari cache sekitar pesan itu bila belum); false bila tidak ditemukan. */
+  const ensureLoaded = async (key: string): Promise<boolean> => {
+    if (lines.some((l) => l.key === key)) return true
+    const ordered = all.filter(live).sort((a, b) => a.seq - b.seq)
+    const index = ordered.findIndex((m) => m.client_msg_id === key)
+    if (index < 0) return false
+    const start = Math.max(0, index - 10)
+    const pending = lines.filter((l) => l.pending)
+    lines = [...(await Promise.all(ordered.slice(start, start + MAX_JUMP_MESSAGES).map(toLine))), ...pending]
+    hasOlder = start > 0 || !serverExhausted
+    emit()
+    return true
+  }
+
+  /** Hapus riwayat di perangkat ini saja; pesan di server dan perangkat lain tidak ikut terhapus. */
+  const clearLocal = async () => {
+    const upTo = Math.max(lines.reduce((max, l) => (l.pending ? max : Math.max(max, l.seq)), 0), clearedUpToSeq)
+    await deps.store.clear(upTo).catch(() => undefined)
+    clearedUpToSeq = upTo
+    deletedIds = new Set()
+    all = []
+    lines = []
+    pinLines = []
+    hasOlder = false
+    emit()
+  }
+
+  return {
+    subscribe,
+    snapshot,
+    init,
+    loadOlder,
+    onRealtime,
+    refreshReads,
+    resync,
+    send,
+    remove,
+    quote,
+    setMembers,
+    togglePin,
+    buildSearchPool,
+    ensureLoaded,
+    clearLocal,
+    maxPins: MAX_PINS,
+  }
+}

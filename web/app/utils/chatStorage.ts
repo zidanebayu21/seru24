@@ -1,6 +1,12 @@
 import { peerLabel, type Conversation } from '#shared/chat-core'
 import type { ChatMessage } from '#shared/e2ee-core'
 
+/** Pesan yang bisa dicache: chat 1-ke-1 (ChatMessage) dan grup (GroupMessage); isinya tetap ciphertext. */
+interface CachedRow {
+  client_msg_id: string
+  seq: number
+}
+
 const CHAT_DB_NAME = 'seru24_chat_cache'
 const CHAT_DB_VERSION = 1
 const KEYRING_DB_NAME = 'seru24'
@@ -233,10 +239,10 @@ export const loadLocalConversations = async (userId: string): Promise<Conversati
 }
 
 /** Simpan atau perbarui pesan percakapan ke IndexedDB Chrome (terenkripsi AES-GCM). */
-export const saveLocalMessages = async (
+export const saveLocalMessages = async <T extends CachedRow = ChatMessage>(
   userId: string,
   conversationId: string,
-  messages: ChatMessage[],
+  messages: T[],
 ): Promise<void> => {
   if (!isSupported() || !userId || !conversationId || messages.length === 0) return
   await withDb(async (db) => {
@@ -264,11 +270,11 @@ export const saveLocalMessages = async (
 }
 
 /** Muat pesan lokal dan daftar penanda pesan yang pernah dihapus lokal untuk satu percakapan. */
-export const loadLocalConversationState = async (
+export const loadLocalConversationState = async <T extends CachedRow = ChatMessage>(
   userId: string,
   conversationId: string,
-): Promise<{ messages: ChatMessage[]; deletedIds: Set<string>; clearedUpToSeq: number }> => {
-  const empty = { messages: [], deletedIds: new Set<string>(), clearedUpToSeq: 0 }
+): Promise<{ messages: T[]; deletedIds: Set<string>; clearedUpToSeq: number }> => {
+  const empty = { messages: [] as T[], deletedIds: new Set<string>(), clearedUpToSeq: 0 }
   if (!isSupported() || !userId || !conversationId) return empty
 
   return withDb(async (db) => {
@@ -284,9 +290,9 @@ export const loadLocalConversationState = async (
     const clearedUpToSeq = clearedRecord?.clearedUpToSeq ?? 0
     if (!wrapKey) return { messages: [], deletedIds, clearedUpToSeq }
 
-    const decoded = await Promise.all(msgRecords.map((r) => openJson<ChatMessage>(wrapKey, r.iv, r.data)))
+    const decoded = await Promise.all(msgRecords.map((r) => openJson<T>(wrapKey, r.iv, r.data)))
     const messages = decoded
-      .filter((m): m is ChatMessage => m !== null && !deletedIds.has(m.client_msg_id) && m.seq > clearedUpToSeq)
+      .filter((m): m is T => m !== null && !deletedIds.has(m.client_msg_id) && m.seq > clearedUpToSeq)
       .sort((a, b) => a.seq - b.seq)
 
     return { messages, deletedIds, clearedUpToSeq }

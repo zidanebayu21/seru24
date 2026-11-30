@@ -94,15 +94,23 @@ cd ..; .\release_apk.ps1  # build + unggah ke Google Drive (butuh NUXT_GDRIVE_* 
 Rancangan lengkap: [doc/group.md](doc/group.md).
 
 - **Migrasi (berurutan, dijalankan manual oleh pemilik proyek):**
-  1. `20261130100000_seru24_groups.sql`: sudah dijalankan.
-  2. `20261130110000_seru24_group_client_id.sql`: **belum dijalankan.** `seru24_create_group` menerima `conversation_id` buatan klien (id dipakai sebagai salt HKDF envelope, jadi klien harus tahu sebelum membungkus kunci). **Jalankan ini sebelum deploy web/mobile versi grup**, kalau tidak "Buat grup" gagal.
+  1. `20261130100000_seru24_groups.sql`, `20261130110000_seru24_group_client_id.sql`, `20261130120000_seru24_group_offline_column_fix.sql`: sudah dijalankan.
+  2. `20261130130000_seru24_group_receipts_push.sql`: **belum dijalankan.** Menambah `seru24_group_read_seqs` (centang dua), siaran `read` untuk grup di `seru24_mark_read`, dan target push grup di `seru24_push_targets_for_message` (endpoint `/api/push/notify` tidak berubah). Tanpa ini, grup tetap jalan tapi tanpa centang dua dan tanpa push. Jangan jalankan `20261120100000_seru24_offline_sent_at.sql` sesudahnya tanpa mengulang bagian 4 migrasi grup: file itu menimpa `broadcast_message` dan `seru24_get_messages`.
 - **Kode (hanya web Nuxt dan mobile React Native; jangan sentuh `mobile-rust/`):**
   - `web/shared/group-crypto.ts`: envelope (X25519 + HKDF + AES-256-GCM), `key_check` (HMAC-SHA256), kunci pesan dan nama per epoch.
-  - `web/shared/group-core.ts`: orkestrasi (buat grup, buka envelope + cek `key_check`, kirim/baca, undang, keluarkan + rotasi, link undangan, ganti nama). Tes: `web/test/shared/group-crypto.test.ts` dan `group-core.test.ts`.
-  - Web: `web/app/utils/groups.ts`, halaman `pages/grup/baru.vue`, `pages/grup/[id].vue`, `pages/grup/gabung.vue`, daftar grup di `pages/chats/index.vue`.
-  - Mobile: `groups` di `src/lib/core.ts`, `screens/NewGroupScreen.tsx` (termasuk tempel link undangan), `screens/GroupScreen.tsx`, daftar grup di `ChatListScreen.tsx`.
-- **Belum didukung:** lampiran/file, pesan terjadwal, push notifikasi, tanda terbaca, dan cache lokal/offline untuk grup (pesan grup baru `kind = 'text'`, dibaca langsung dari server). Link undangan di web butuh login lebih dulu; bila diarahkan ke halaman login, fragment `#token` bisa hilang dan link perlu dibuka lagi setelah login. Mobile belum menangani deep link (link ditempel manual).
-- **Belum diuji di database:** kedua migrasi grup belum pernah lolos dry run lokal (lihat "Dry run migrasi" di bawah). Yang sudah dites: kripto dan orkestrasi dengan server palsu di memori (`npm test` web: 232 lolos, `npx jest` mobile: 52 lolos, `npm run build` web sukses).
+  - `web/shared/group-core.ts`: orkestrasi grup (buat, buka envelope + cek `key_check`, undang, keluarkan + rotasi, link undangan, ganti nama).
+  - `web/shared/group-chat-core.ts`: pengendali percakapan yang dipakai bersama web dan mobile (cache lokal, pesan lama, sinkron, kirim, balas, hapus, pin, cari, centang baca). Layar hanya menampilkan snapshot-nya.
+  - Web: `utils/groups.ts`, `utils/groupChat.ts`, halaman `pages/grup/baru.vue`, `[id].vue`, `gabung.vue`, daftar grup di `pages/chats/index.vue`. Notifikasi web memilih rute lewat `conversationPath` (grup punya `key_epoch`).
+  - Mobile: `groups` di `src/lib/core.ts`, `src/lib/groupChat.ts`, `screens/NewGroupScreen.tsx` (termasuk tempel link undangan), `screens/GroupScreen.tsx`, daftar grup di `ChatListScreen.tsx`.
+  - Tes: `web/test/shared/group-crypto.test.ts`, `group-core.test.ts`, `group-chat-core.test.ts`.
+- **Sudah sama dengan chat 1-ke-1:** teks E2EE, muat pesan lama, cache lokal terenkripsi (tampil dari cache saat offline), balas, hapus pesan sendiri, pin, cari di perangkat, pemisah hari, centang baca (setelah migrasi 130000), push (setelah migrasi 130000), bersihkan riwayat lokal, laporkan anggota.
+- **Belum sama (urutan yang disarankan):**
+  1. Lampiran file/gambar/pesan suara: `seru24_file_begin` memakai `peer_of`, dan `seru24_send_group_message` baru menerima `kind = 'text'`.
+  2. Pesan terjadwal (`seru24_schedule_message` memakai `peer_of`).
+  3. Antrean kirim saat offline di mobile (`queueMessage` saat ini hanya untuk chat 1-ke-1) dan status mengetik/online anggota.
+  4. Cek perubahan kunci anggota (TOFU) seperti di chat 1-ke-1.
+  5. Link undangan web yang tahan login (fragment `#token` bisa hilang saat dialihkan ke login) dan deep link di mobile.
+- **Belum diuji di database:** migrasi grup belum pernah lolos dry run lokal (lihat "Dry run migrasi" di bawah). Yang sudah dites: kripto dan pengendali dengan server palsu di memori (`npm test` web: 247 lolos, `npx jest` mobile: 52 lolos, `npm run build` web sukses). Layar belum pernah dijalankan di browser atau HP sungguhan.
 
 ## Alur kerja
 
