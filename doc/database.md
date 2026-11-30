@@ -8,7 +8,7 @@ Prinsip: sesedikit mungkin komponen, tetapi isi pesan tetap terenkripsi end-to-e
 
 | Masuk | Ditunda |
 |---|---|
-| Chat 1-ke-1 antar pengguna terdaftar | Grup |
+| Chat 1-ke-1 antar pengguna terdaftar | Grup: lampiran, push, terjadwal (grup teks + E2EE sudah dirancang di [group.md](group.md)) |
 | Teks, gambar, file (maks 10 MB) | Panggilan suara/video |
 | E2EE isi pesan dan media | Forward secrecy (Double Ratchet) |
 | Blokir pengguna, ban oleh admin | Reaksi emoji, laporan pengguna |
@@ -131,13 +131,15 @@ PK `(user_id, key_version)`. Tidak boleh diubah setelah dibuat (hanya `revoked_a
 | Kolom | Tipe | Keterangan |
 |---|---|---|
 | `id` | uuid PK | |
-| `direct_key` | text unique not null | `least(a,b) \|\| ':' \|\| greatest(a,b)`; satu percakapan per pasangan |
+| `direct_key` | text unique null | `least(a,b) \|\| ':' \|\| greatest(a,b)`; satu percakapan per pasangan. Wajib terisi bila `kind = 'direct'`, null bila `group` |
+| `kind` | text default `'direct'` check in (`direct`,`group`) | tambahan grup, lihat [group.md](group.md) |
+| `key_epoch`, `rotation_needed` | int default 0, boolean default false | tambahan grup: epoch group key aktif, tanda perlu rotasi |
 | `disappear_after_seconds` | int null check `> 0` | null = tidak berumur |
 | `last_seq` | bigint default 0 | penghitung urutan pesan |
 | `last_message_at` | timestamptz null | urutan daftar chat |
 | `created_at` | timestamptz default `now()` | |
 
-### 6. `conversation_members` (tepat 2 baris per percakapan)
+### 6. `conversation_members` (tepat 2 baris per percakapan `direct`; grup lihat [group.md](group.md))
 
 | Kolom | Tipe | Keterangan |
 |---|---|---|
@@ -164,7 +166,8 @@ PK `(conversation_id, user_id)`. Index `(user_id)`.
 | `ciphertext` | text null | isi terenkripsi; null bila dihapus |
 | `nonce` | text null | 12 byte, base64 |
 | `sender_key_version` | int not null | versi kunci yang dipakai |
-| `recipient_key_version` | int not null | |
+| `recipient_key_version` | int null | wajib untuk `direct`, null untuk grup |
+| `key_epoch` | int null | tambahan grup: wajib untuk grup, null untuk `direct` (dijaga trigger `messages_kind_guard`) |
 | `reply_to` | uuid null FK `messages(id)` on delete set null | |
 | `attachment_id` | uuid null FK `attachments(id)` | |
 | `created_at` | timestamptz default `now()` | |

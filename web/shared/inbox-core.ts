@@ -3,10 +3,11 @@
 
 import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js'
 
-export type InboxEvent = 'message_new' | 'message_update' | 'read'
+/** group_update: keanggotaan, peran, nama, atau kunci grup berubah; klien memuat ulang data grup. */
+export type InboxEvent = 'message_new' | 'message_update' | 'read' | 'group_update'
 export type InboxHandler = (event: InboxEvent, payload: Record<string, unknown>) => void
 
-const EVENTS: InboxEvent[] = ['message_new', 'message_update', 'read']
+const EVENTS: InboxEvent[] = ['message_new', 'message_update', 'read', 'group_update']
 
 export const createInbox = (getClient: () => SupabaseClient, getUserId: () => string | undefined) => {
   const handlers = new Set<InboxHandler>()

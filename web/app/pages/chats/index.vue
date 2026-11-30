@@ -47,11 +47,26 @@ const loadMore = async () => {
   }
 }
 
+const groupItems = ref<Array<{ group: GroupSummary; name: string }>>([])
+
+const loadGroups = async () => {
+  try {
+    const rows = await groups.listGroups()
+    groupItems.value = await Promise.all(
+      rows.map(async (group) => ({ group, name: (await groups.groupName(group)) ?? 'Grup (kunci tidak tersedia)' })),
+    )
+  } catch {
+    // grup bersifat tambahan: daftar chat 1-ke-1 tetap tampil bila grup gagal dimuat
+  }
+}
+
+const reloadAll = () => Promise.all([load(), loadGroups()])
+
 let reloadTimer: ReturnType<typeof setTimeout> | undefined
 const stopInbox = onInbox((event) => {
-  if (event !== 'message_new') return
+  if (event !== 'message_new' && event !== 'group_update') return
   clearTimeout(reloadTimer)
-  reloadTimer = setTimeout(load, 300)
+  reloadTimer = setTimeout(reloadAll, 300)
 })
 // tab terlihat lagi / koneksi kembali: siaran realtime yang terlewat (jumlah belum dibaca, urutan) disusul
 const reloadOnReturn = () => {
@@ -102,13 +117,14 @@ const startChat = async (user: FoundUser) => {
   }
 }
 
-onMounted(load)
+onMounted(reloadAll)
 </script>
 
 <template>
   <main class="page">
     <header class="top row">
       <h1 class="title">Chat</h1>
+      <NuxtLink to="/grup/baru" class="new-group">Grup baru</NuxtLink>
       <AccountMenu />
     </header>
 
@@ -126,6 +142,24 @@ onMounted(load)
     </div>
     <p v-else-if="searched" class="muted">Pengguna tidak ditemukan.</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
+
+    <ul v-if="groupItems.length" class="list">
+      <li v-for="item in groupItems" :key="item.group.id">
+        <NuxtLink :to="`/grup/${item.group.id}`" class="item">
+          <Avatar :name="item.name" :seed="item.group.id" :size="46" />
+          <div class="who">
+            <div class="line">
+              <strong>{{ item.name }}</strong>
+              <span class="time" :class="{ fresh: item.group.unread > 0 }">{{ formatTime(item.group.last_message_at) }}</span>
+            </div>
+            <div class="line">
+              <p class="sub">Grup · {{ item.group.member_count }} anggota</p>
+              <span v-if="item.group.unread > 0" class="badge">{{ item.group.unread }}</span>
+            </div>
+          </div>
+        </NuxtLink>
+      </li>
+    </ul>
 
     <ul v-if="conversations.length" class="list">
       <li v-for="c in conversations" :key="c.id">
@@ -151,14 +185,15 @@ onMounted(load)
     <button v-if="hasMore" class="more" type="button" :disabled="loadingMore" @click="loadMore">
       {{ loadingMore ? 'Memuat…' : 'Muat lebih banyak' }}
     </button>
-    <p v-if="!conversations.length" class="muted empty">Belum ada percakapan. Cari teman dengan username-nya.</p>
+    <p v-if="!conversations.length && !groupItems.length" class="muted empty">Belum ada percakapan. Cari teman dengan username-nya.</p>
   </main>
 </template>
 
 <style scoped>
 .page { max-width: 640px; margin: 0 auto; padding: 20px 16px 32px; display: grid; gap: 14px; }
 .top { justify-content: space-between; }
-.title { margin: 0; font-size: 28px; line-height: 1.1; letter-spacing: -.03em; }
+.title { margin: 0; font-size: 28px; line-height: 1.1; letter-spacing: -.03em; flex: 1; }
+.new-group { font-size: 14px; font-weight: 600; color: var(--accent); text-decoration: none; }
 .more { justify-self: center; }
 .search input { flex: 1; border-radius: 999px; padding-left: 18px; }
 .search button { border-radius: 999px; }

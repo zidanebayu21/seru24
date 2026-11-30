@@ -89,10 +89,31 @@ cd ..; .\release_apk.ps1  # build + unggah ke Google Drive (butuh NUXT_GDRIVE_* 
 - Kunci chat dan penanda perangkat disimpan di Android Keystore (`react-native-keychain`).
 - Push notification: taruh `google-services.json` dari Firebase di `android/app/` (tanpa file ini build tetap jalan).
 
+## Grup chat (status)
+
+Rancangan lengkap: [doc/group.md](doc/group.md).
+
+- **Migrasi (berurutan, dijalankan manual oleh pemilik proyek):**
+  1. `20261130100000_seru24_groups.sql`: sudah dijalankan.
+  2. `20261130110000_seru24_group_client_id.sql`: **belum dijalankan.** `seru24_create_group` menerima `conversation_id` buatan klien (id dipakai sebagai salt HKDF envelope, jadi klien harus tahu sebelum membungkus kunci). **Jalankan ini sebelum deploy web/mobile versi grup**, kalau tidak "Buat grup" gagal.
+- **Kode (hanya web Nuxt dan mobile React Native; jangan sentuh `mobile-rust/`):**
+  - `web/shared/group-crypto.ts`: envelope (X25519 + HKDF + AES-256-GCM), `key_check` (HMAC-SHA256), kunci pesan dan nama per epoch.
+  - `web/shared/group-core.ts`: orkestrasi (buat grup, buka envelope + cek `key_check`, kirim/baca, undang, keluarkan + rotasi, link undangan, ganti nama). Tes: `web/test/shared/group-crypto.test.ts` dan `group-core.test.ts`.
+  - Web: `web/app/utils/groups.ts`, halaman `pages/grup/baru.vue`, `pages/grup/[id].vue`, `pages/grup/gabung.vue`, daftar grup di `pages/chats/index.vue`.
+  - Mobile: `groups` di `src/lib/core.ts`, `screens/NewGroupScreen.tsx` (termasuk tempel link undangan), `screens/GroupScreen.tsx`, daftar grup di `ChatListScreen.tsx`.
+- **Belum didukung:** lampiran/file, pesan terjadwal, push notifikasi, tanda terbaca, dan cache lokal/offline untuk grup (pesan grup baru `kind = 'text'`, dibaca langsung dari server). Link undangan di web butuh login lebih dulu; bila diarahkan ke halaman login, fragment `#token` bisa hilang dan link perlu dibuka lagi setelah login. Mobile belum menangani deep link (link ditempel manual).
+- **Belum diuji di database:** kedua migrasi grup belum pernah lolos dry run lokal (lihat "Dry run migrasi" di bawah). Yang sudah dites: kripto dan orkestrasi dengan server palsu di memori (`npm test` web: 232 lolos, `npx jest` mobile: 52 lolos, `npm run build` web sukses).
+
 ## Alur kerja
 
 - Setiap perubahan: jalankan `npm test` dan `npm run build` di `web/` (dan `npx jest` di `mobile/` bila menyentuh mobile).
 - **Jika test dan build berhasil, langsung commit dan push ke `main`** (tanpa menunggu konfirmasi); Vercel deploy otomatis.
 - Jika test atau build gagal: jangan commit; perbaiki dulu.
 - Migrasi SQL di `supabase/migrations/` dijalankan berurutan sesuai nama file, hanya dengan izin pemilik proyek.
+- **Dry run migrasi (rencana, belum dilakukan):** sebelum memberi SQL baru ke pemilik proyek, uji dulu di Postgres lokal sekali pakai, bukan di database live. Postgres 16 sudah ada di `C:\Program Files\PostgreSQL\16`.
+  1. `initdb` cluster sementara di folder temp (port acak, `--auth=trust`), buat database kosong.
+  2. Buat stub Supabase: role `anon`/`authenticated`/`service_role`, schema `extensions` (citext, pgcrypto), `auth.users` + `auth.uid()` (baca `request.jwt.claim.sub`), `realtime.send`/`realtime.messages`/`realtime.topic()`, dan `cron.schedule`/`cron.unschedule`/`cron.job`.
+  3. Jalankan semua migrasi berurutan dengan `psql -v ON_ERROR_STOP=1`; lewati baris `create extension pg_cron`. Migrasi baru dijalankan terakhir.
+  4. Uji alur utamanya dengan `set_config('request.jwt.claim.sub', ...)` dan `request.headers` (`x-visitor-key`), lalu hapus cluster sementaranya.
+  Alasan: error seperti "cannot change return type of existing function" baru ketahuan setelah SQL dijalankan di database asli. Docker Desktop di mesin ini sering tidak aktif, jadi pakai Postgres lokal.
 - Rilis Android: `.\release_apk.ps1`; aplikasi versi lama menampilkan banner "Versi baru" dan bisa memperbarui langsung.

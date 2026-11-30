@@ -8,6 +8,7 @@ import { SecureFetchError, createSecureFetch } from '../../../web/shared/secure-
 import { createSessionCore, isNetworkError } from '../../../web/shared/session-core';
 import { createAccountCore, type AccountState, type AccountStatus, type Me } from '../../../web/shared/account-core';
 import { createE2ee } from '../../../web/shared/e2ee-core';
+import { createGroups } from '../../../web/shared/group-core';
 import { createInbox } from '../../../web/shared/inbox-core';
 import { createConversationPresence, type PeerPresence } from '../../../web/shared/presence-core';
 import type { CallSignal } from '../../../web/shared/call-core';
@@ -159,6 +160,13 @@ export const e2ee = createE2ee({
     get: userId => readSecure(`seru24.pubkeys.${userId}`),
     set: (userId, value) => writeSecure(`seru24.pubkeys.${userId}`, value),
   },
+});
+
+// Grup chat E2EE (shared/group-core.ts); group key hanya di memori aplikasi.
+export const groups = createGroups({
+  rpc,
+  getKeyring: () => accountApi.getKeyring(),
+  getMe: () => account.me,
 });
 
 // ---- Status koneksi (offline = sesi belum bisa dipulihkan karena jaringan; data dari cache) ----

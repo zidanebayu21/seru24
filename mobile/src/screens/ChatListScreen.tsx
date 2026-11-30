@@ -11,7 +11,8 @@ import {
   type FoundUser,
 } from '../../../web/shared/chat-core';
 import { loadLocalConversations, saveLocalConversations } from '../lib/chatStorage';
-import { account, inbox, listConversations, rpc } from '../lib/core';
+import type { GroupSummary } from '../../../web/shared/group-core';
+import { account, groups, inbox, listConversations, rpc } from '../lib/core';
 import { getPreview, previewFromEvent, refreshPreviews } from '../lib/previews';
 import { requestNearbyPermissions } from '../lib/nearby';
 import {
@@ -36,10 +37,13 @@ import { colors, themed, ui } from '../theme';
 interface Props {
   onOpen: (conversation: Conversation) => void;
   onOpenNearby: () => void;
+  onOpenGroup: (groupId: string) => void;
+  onNewGroup: () => void;
   onSignedOut: () => void;
 }
 
-export const ChatListScreen = ({ onOpen, onOpenNearby, onSignedOut }: Props) => {
+export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, onSignedOut }: Props) => {
+  const [groupItems, setGroupItems] = useState<Array<{ group: GroupSummary; name: string }>>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [query, setQuery] = useState('');
   const [found, setFound] = useState<FoundUser | null>(null);
@@ -157,10 +161,25 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onSignedOut }: Props) => 
     }
   }, []);
 
+  // grup bersifat tambahan: daftar chat 1-ke-1 tetap tampil bila grup gagal dimuat
+  const loadGroups = useCallback(async () => {
+    try {
+      const rows = await groups.listGroups();
+      setGroupItems(await Promise.all(rows.map(async group => ({ group, name: (await groups.groupName(group)) ?? 'Grup (kunci tidak tersedia)' }))));
+    } catch {
+      // diabaikan
+    }
+  }, []);
+
   useEffect(() => {
     void load().catch(() => {});
+    void loadGroups();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = inbox.onInbox((event, payload) => {
+      if (event === 'group_update') {
+        void loadGroups();
+        return;
+      }
       if (event === 'message_new' || event === 'message_update') {
         // cuplikan langsung diperbarui dari pesan yang masuk, tanpa menunggu daftar dimuat ulang
         const target = conversationsRef.current.find(c => c.id === payload.conversation_id);
@@ -176,12 +195,14 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onSignedOut }: Props) => 
       clearTimeout(timer);
       timer = setTimeout(() => {
         void load().catch(() => {});
+        void loadGroups();
       }, 300);
     });
     // aktif lagi setelah di latar belakang (realtime putus): susul jumlah belum dibaca dan urutan
     const appState = AppState.addEventListener('change', state => {
       if (state === 'active') {
         void load().catch(() => {});
+        void loadGroups();
       }
     });
     return () => {
@@ -189,7 +210,7 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onSignedOut }: Props) => 
       appState.remove();
       clearTimeout(timer);
     };
-  }, [load]);
+  }, [load, loadGroups]);
 
   const loadMore = async () => {
     if (loadingMore || !hasMore) return;
@@ -260,6 +281,9 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onSignedOut }: Props) => 
         <View style={[ui.row, { gap: 8 }]}>
           <Text style={styles.title}>Chat</Text>
           {syncing ? <ActivityIndicator size="small" color={colors.accent} accessibilityLabel="Menyinkronkan" /> : null}
+          <Pressable accessibilityRole="button" accessibilityLabel="Buat grup baru" onPress={onNewGroup}>
+            <Text style={ui.link}>Grup baru</Text>
+          </Pressable>
         </View>
         <View style={[ui.row, { gap: 6 }]}>
           <Text style={[ui.muted, { fontSize: 12 }]}>Dekat</Text>
@@ -328,7 +352,34 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onSignedOut }: Props) => 
         onEndReached={loadMore}
         onEndReachedThreshold={0.5}
         ListFooterComponent={loadingMore ? <ActivityIndicator style={{ paddingVertical: 12 }} /> : undefined}
-        ListEmptyComponent={<Text style={[ui.muted, { textAlign: 'center', paddingVertical: 24 }]}>Belum ada percakapan. Cari teman dengan username-nya.</Text>}
+        ListHeaderComponent={
+          groupItems.length ? (
+            <View>
+              {groupItems.map(({ group, name }) => (
+                <Pressable
+                  key={group.id}
+                  onPress={() => onOpenGroup(group.id)}
+                  android_ripple={{ color: `${colors.accent}22` }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Buka grup ${name}`}
+                  style={styles.item}>
+                  <Avatar name={name} seed={group.id} size={52} />
+                  <View style={{ flex: 1, gap: 3 }}>
+                    <View style={styles.line}>
+                      <Text numberOfLines={1} style={styles.name}>{name}</Text>
+                      <Text style={[styles.time, group.unread > 0 ? styles.timeFresh : null]}>{formatTime(group.last_message_at)}</Text>
+                    </View>
+                    <View style={styles.line}>
+                      <Text numberOfLines={1} style={[ui.muted, { flex: 1, fontSize: 14 }]}>Grup · {group.member_count} anggota</Text>
+                      {group.unread > 0 ? <Text style={styles.badge}>{group.unread}</Text> : null}
+                    </View>
+                  </View>
+                </Pressable>
+              ))}
+            </View>
+          ) : undefined
+        }
+        ListEmptyComponent={groupItems.length ? undefined :<Text style={[ui.muted, { textAlign: 'center', paddingVertical: 24 }]}>Belum ada percakapan. Cari teman dengan username-nya.</Text>}
         renderItem={({ item }) => (
           <Pressable
             onPress={() => onOpen(item)}

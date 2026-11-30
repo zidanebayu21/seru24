@@ -112,16 +112,16 @@ export const deriveConversationKey = (
   return key
 }
 
-const messageAad = (ctx: MessageContext): Uint8Array =>
+export const messageAad = (ctx: MessageContext): Uint8Array =>
   utf8ToBytes(`${ctx.conversationId}|${ctx.senderId}|${ctx.clientMsgId}|${ctx.kind}`)
 
-const seal = (key: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): EncryptedPayload => {
+export const seal = (key: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): EncryptedPayload => {
   const nonce = randomBytes(NONCE_BYTES)
   const ciphertext = gcm(key, nonce, aad).encrypt(plaintext)
   return { ciphertext: toBase64(ciphertext), nonce: toBase64(nonce) }
 }
 
-const open = (key: Uint8Array, payload: EncryptedPayload, aad: Uint8Array): Uint8Array =>
+export const open = (key: Uint8Array, payload: EncryptedPayload, aad: Uint8Array): Uint8Array =>
   gcm(key, fromBase64(payload.nonce), aad).decrypt(fromBase64(payload.ciphertext))
 
 /** Isi pesan berupa JSON kecil, mis. { t: "halo" }. Gagal autentikasi = exception. */

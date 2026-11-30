@@ -11,12 +11,14 @@ import { loadNotifySetting, startNotifications, stopNotifications, updateNotific
 import { AuthScreen } from './screens/AuthScreen';
 import { ChatListScreen } from './screens/ChatListScreen';
 import { ChatScreen } from './screens/ChatScreen';
+import { GroupScreen } from './screens/GroupScreen';
+import { NewGroupScreen } from './screens/NewGroupScreen';
 import { NearbyChatScreen } from './screens/NearbyChatScreen';
 import { NearbyScreen } from './screens/NearbyScreen';
 import { colors, isDarkMode, loadTheme, onThemeChange, themeVersion, ui } from './theme';
 
 // boot = membaca profil tersimpan (sekejap, layar kosong); loading = belum pernah masuk di perangkat ini
-type Screen = { name: 'boot' } | { name: 'loading' } | { name: 'auth' } | { name: 'list' } | { name: 'chat'; conversation: Conversation } | { name: 'nearby' } | { name: 'nearbyChat'; userId: string };
+type Screen = { name: 'boot' } | { name: 'loading' } | { name: 'auth' } | { name: 'list' } | { name: 'chat'; conversation: Conversation } | { name: 'nearby' } | { name: 'nearbyChat'; userId: string } | { name: 'newGroup' } | { name: 'group'; groupId: string };
 
 const RETRY_MS = 15_000;
 
@@ -24,7 +26,8 @@ const App = () => {
   const [screen, setScreen] = useState<Screen>({ name: 'boot' });
   const activeConversation = useRef<string | null>(null);
   const [themeTick, setThemeTick] = useState(0);
-  const signedIn = screen.name === 'list' || screen.name === 'chat' || screen.name === 'nearby' || screen.name === 'nearbyChat';
+  const signedIn =
+    screen.name === 'list' || screen.name === 'chat' || screen.name === 'nearby' || screen.name === 'nearbyChat' || screen.name === 'newGroup' || screen.name === 'group';
 
   // keluar dari akun: siaran dekat ikut berhenti
   useEffect(() => {
@@ -117,6 +120,8 @@ const App = () => {
           <ChatListScreen
             onOpen={conversation => setScreen({ name: 'chat', conversation })}
             onOpenNearby={() => setScreen({ name: 'nearby' })}
+            onOpenGroup={groupId => setScreen({ name: 'group', groupId })}
+            onNewGroup={() => setScreen({ name: 'newGroup' })}
             onSignedOut={() => setScreen({ name: 'auth' })}
           />
         );
@@ -132,6 +137,10 @@ const App = () => {
         return <NearbyChatScreen userId={screen.userId} onBack={() => setScreen({ name: 'nearby' })} />;
       case 'chat':
         return <ChatScreen conversation={screen.conversation} onBack={() => setScreen({ name: 'list' })} />;
+      case 'newGroup':
+        return <NewGroupScreen onBack={() => setScreen({ name: 'list' })} onOpenGroup={groupId => setScreen({ name: 'group', groupId })} />;
+      case 'group':
+        return <GroupScreen groupId={screen.groupId} onBack={() => setScreen({ name: 'list' })} />;
     }
   };
 
