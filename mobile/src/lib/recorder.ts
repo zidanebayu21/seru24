@@ -53,7 +53,9 @@ export const stopRecording = async (): Promise<PickedFile | null> => {
       mime: 'audio/mp4',
     };
   } catch (error) {
-    if ((error as { code?: string }).code === 'too_short') return null;
+    // not_recording: sudah dihentikan panggilan lain (batas durasi dan tombol kirim bersamaan), bukan kegagalan
+    const code = (error as { code?: string }).code;
+    if (code === 'too_short' || code === 'not_recording') return null;
     throw error;
   }
 };

@@ -134,8 +134,21 @@ public class ShareModule extends ReactContextBaseJavaModule {
         return dir;
     }
 
-    /** Salin ke cache privat dengan batas ukuran; null bila terlalu besar atau tidak bisa dibaca. */
+    /**
+     * Hanya content:// dari aplikasi lain yang diterima. file:// dan provider milik seru24 sendiri ditolak: aplikasi
+     * jahat bisa mengirim intent eksplisit yang menunjuk file privat seru24 (mis. lampiran hasil dekripsi di cache),
+     * yang lalu ikut tersalin dan terkirim ke chat (OWASP MASVS-PLATFORM-1, ASVS 5.0 V5.3.2, CWE-22).
+     */
+    private boolean isForeignContent(Uri uri) {
+        if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) return false;
+        String authority = uri.getAuthority();
+        String own = getReactApplicationContext().getPackageName();
+        return authority != null && !authority.equals(own) && !authority.startsWith(own + ".");
+    }
+
+    /** Salin ke cache privat dengan batas ukuran; null bila terlalu besar, tidak bisa dibaca, atau sumbernya ditolak. */
     private WritableMap copyToCache(Uri uri) {
+        if (!isForeignContent(uri)) return null;
         ContentResolver resolver = getReactApplicationContext().getContentResolver();
         String name = displayName(resolver, uri);
         File target = new File(sharedDir(), UUID.randomUUID().toString().substring(0, 8) + "-" + name);

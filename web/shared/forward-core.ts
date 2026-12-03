@@ -95,6 +95,11 @@ export const createForwarder = (deps: ForwardDeps) => {
     )
   }
 
+  /** Best-effort: gagal menghapus salinan tidak boleh menutupi alasan gagal kirim yang sebenarnya. */
+  const removeCopy = async (id: string) => {
+    await deps.deleteRemoteFile?.(id).catch(() => undefined)
+  }
+
   /** Teruskan file: salin ke tujuan lalu kirim pesan file; file salinan dihapus bila pesannya gagal. */
   const sendFileCopy = async (dest: Destination, file: FileMessageBody, onProgress?: (status: string) => void): Promise<SendResult> => {
     const copy = await deps.copyFile(dest.conversationId, file, onProgress)
@@ -104,10 +109,10 @@ export const createForwarder = (deps: ForwardDeps) => {
           ? deps.groups.encryptFile(dest.conversationId, (await deps.groups.getGroup(dest.conversationId)).key_epoch, copy)
           : deps.e2ee.encryptFile(dest.conversationId, dest.peerId, copy, refresh),
       )
-      if (!result.ok) await deps.deleteRemoteFile?.(copy.id)
+      if (!result.ok) await removeCopy(copy.id)
       return result
     } catch (error) {
-      await deps.deleteRemoteFile?.(copy.id).catch(() => undefined)
+      await removeCopy(copy.id)
       throw error
     }
   }

@@ -90,6 +90,8 @@ public class RecorderModule extends ReactContextBaseJavaModule {
             promise.reject("too_short", "Rekaman terlalu pendek");
             return;
         }
+        // berkas sudah milik JS (dihapus lewat deleteCached): jangan ikut terhapus oleh start()/cancel() berikutnya
+        file = null;
         release();
         if (duration < MIN_DURATION_MS || !result.isFile() || result.length() == 0) {
             result.delete();
