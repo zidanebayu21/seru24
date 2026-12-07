@@ -242,13 +242,19 @@ describe('createGroupChat', () => {
     const deleteRemoteFile = vi.fn(async () => undefined)
     const { chat, rpc } = setup([], { deleteRemoteFile })
     let reply: { ok: boolean; code?: string } = { ok: true }
-    rpc.mockImplementation(async (fn: string) => {
-      if (fn === 'seru24_list_group_scheduled') return []
-      return fn === 'seru24_schedule_group_message' ? reply : null
+    let listed: any[] = []
+    rpc.mockImplementation(async (fn: string, args: any) => {
+      if (fn === 'seru24_list_group_scheduled') return listed
+      if (fn !== 'seru24_schedule_group_message') return null
+      if (reply.ok) listed = [{ id: 's9', client_msg_id: args.p_client_msg_id, kind: 'file', ciphertext: args.p_ciphertext, nonce: 'n',
+                                sender_key_version: 1, key_epoch: 1, send_at: args.p_send_at, status: 'pending', error_code: null }]
+      return reply
     })
     await chat.init()
     const at = new Date('2026-12-08T01:00:00Z')
     expect((await chat.scheduleFile(async () => FILE, at)).ok).toBe(true)
+    // daftar jadwal menampilkan label file, bukan "Pesan terjadwal"
+    expect(chat.snapshot().scheduled[0]?.text).toBe(`📎 ${FILE.name}`)
     const call = rpc.mock.calls.find(([fn]) => fn === 'seru24_schedule_group_message')![1]
     expect(call).toMatchObject({ p_kind: 'file', p_attachment_id: FILE.id, p_send_at: at.toISOString() })
     expect(deleteRemoteFile).not.toHaveBeenCalled()

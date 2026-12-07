@@ -169,8 +169,14 @@ export const createGroupChat = (deps: GroupChatDeps) => {
 
   const fileLabel = (file: FileMessageBody) => (isVoiceFile(file) ? '🎤 Pesan suara' : `📎 ${file.name}`)
 
-  const toLine = async (m: GroupMessage): Promise<GroupLine> => {
+  /** Isi yang ditampilkan: label "📎 nama" / "🎤 Pesan suara" untuk file, selain itu teks. */
+  const openContent = async (m: GroupMessage) => {
     const file = await deps.groups.decryptFile(m)
+    return { file, text: file ? fileLabel(file) : await deps.groups.decryptText(m) }
+  }
+
+  const toLine = async (m: GroupMessage): Promise<GroupLine> => {
+    const { file, text } = await openContent(m)
     return {
       key: m.client_msg_id,
       id: m.id,
@@ -178,7 +184,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
       senderId: m.sender_id,
       mine: m.sender_id === deps.myId(),
       sender: (m.sender_id && labels.get(m.sender_id)) || 'Mantan anggota',
-      text: file ? fileLabel(file) : await deps.groups.decryptText(m),
+      text,
       createdAt: messageTime(m),
       revised: Boolean(m.offline_sent_at),
       deleted: Boolean(m.deleted_at),
@@ -358,7 +364,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
       const rows = await deps.rpc<GroupScheduledRow[]>('seru24_list_group_scheduled', { p_conversation_id: conversationId })
       const myId = deps.myId() ?? ''
       scheduled = await Promise.all(
-        (rows ?? []).map(async (row) => ({ row, text: await deps.groups.decryptText(scheduledAsGroupMessage(row, conversationId, myId)) })),
+        (rows ?? []).map(async (row) => ({ row, text: (await openContent(scheduledAsGroupMessage(row, conversationId, myId))).text })),
       )
     } catch {
       scheduled = []

@@ -1,10 +1,10 @@
 import { useEffect, useRef } from 'react';
 import { createDraftKeeper } from '../../../web/shared/draft-core';
-import { readSetting, writeSetting } from './core';
+import { readSetting, removeSetting, writeSetting } from './core';
 
 /** Draf pesan untuk satu percakapan, disimpan di secure storage HP: dipulihkan saat layar dibuka, disimpan saat diketik dan saat ditutup. */
 export const useDraft = (conversationId: string, draft: string, setDraft: (text: string) => void) => {
-  const keeper = useRef(createDraftKeeper({ get: name => readSetting(name), set: (name, value) => writeSetting(name, value) }, conversationId));
+  const keeper = useRef(createDraftKeeper({ get: name => readSetting(name), set: (name, value) => (value ? writeSetting(name, value) : removeSetting(name)) }, conversationId));
   const typed = useRef(draft);
   typed.current = draft;
 

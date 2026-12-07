@@ -358,3 +358,5 @@ export const webUrl = (path: string) => `${API_BASE_URL}${path}`;
 /** Pengaturan kecil per perangkat (mis. notifikasi), disimpan di Keystore. */
 export const readSetting = (name: string) => readSecure(`seru24.setting.${name}`).catch(() => null);
 export const writeSetting = (name: string, value: string) => writeSecure(`seru24.setting.${name}`, value).catch(() => undefined);
+/** Keychain menolak nilai kosong, jadi pengaturan kosong dihapus, bukan ditulis. */
+export const removeSetting = (name: string) => removeSecure(`seru24.setting.${name}`).then(() => undefined).catch(() => undefined);
