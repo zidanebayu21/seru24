@@ -1,6 +1,8 @@
 // Logika kirim terjadwal yang dipakai web dan Android: pilihan waktu, validasi, format, dan parameter RPC.
 // Semua waktu dihitung di zona waktu perangkat; server menyimpan timestamptz (UTC).
 
+import { isMissingFunction } from './rpc-errors'
+
 export const MIN_SCHEDULE_LEAD_MS = 60_000
 export const MAX_SCHEDULE_LEAD_MS = 30 * 86_400_000
 export const MAX_PENDING_SCHEDULED = 20
@@ -12,9 +14,14 @@ export interface SchedulePreset {
   at: Date
 }
 
+/** Isi jadwal: teks, atau dokumen/pesan suara (kind 'file', migrasi 20261207130000). */
+export type ScheduledKind = 'text' | 'file'
+
 export interface ScheduledRow {
   id: string
   client_msg_id: string
+  /** Kosong pada server lama (sebelum migrasi 20261207130000) = teks. */
+  kind?: ScheduledKind
   ciphertext: string
   nonce: string
   sender_key_version: number
@@ -31,6 +38,9 @@ export interface ScheduleResult {
   send_at?: string
 }
 
+/** Server belum menjalankan migrasi 20261207130000 (fungsi jadwal belum menerima p_kind). */
+export const SCHEDULE_FILE_UNAVAILABLE = 'Jadwal dokumen dan pesan suara belum tersedia. Coba lagi nanti.'
+
 /** Kode penolakan seru24_schedule_message dan alasan gagal terkirim -> pesan untuk pengguna. */
 export const SCHEDULE_ERRORS: Record<string, string> = {
   device_not_registered: 'Perangkat belum terdaftar. Buka ulang aplikasi.',
@@ -44,6 +54,8 @@ export const SCHEDULE_ERRORS: Record<string, string> = {
   rate_limited: 'Terlalu cepat. Tunggu sebentar.',
   stale_epoch: 'Kunci grup berubah. Jadwalkan ulang pesan ini.',
   invalid_input: 'Pesan tidak valid.',
+  invalid_attachment: 'File tidak bisa dijadwalkan. Coba unggah ulang.',
+  unsupported_kind: SCHEDULE_FILE_UNAVAILABLE,
   not_ready: 'Pesan terjadwal belum tersedia. Coba lagi nanti.',
   internal: 'Terjadi kesalahan di server.',
 }
@@ -105,27 +117,35 @@ export const formatScheduleTime = (iso: string, now: Date): string => {
   return `${day} ${clock}`
 }
 
-/** Parameter seru24_schedule_message dari hasil enkripsi pesan teks (p_kind tidak dikirim: selalu teks). */
-export const toScheduleParams = (
-  sealed: {
-    p_conversation_id: string
-    p_client_msg_id: string
-    p_ciphertext: string
-    p_nonce: string
-    p_sender_key_version: number
-    p_recipient_key_version: number
-  },
-  sendAt: Date,
-  replyTo: string | null,
-) => ({
+interface SealedContent {
+  p_conversation_id: string
+  p_client_msg_id: string
+  p_ciphertext: string
+  p_nonce: string
+  p_sender_key_version: number
+  /** Hasil encryptFile: 'file' + id lampiran. Teks tidak mengirim p_kind agar tetap jalan di server lama. */
+  p_kind?: string
+  p_attachment_id?: string
+}
+
+const fileParams = (sealed: SealedContent) =>
+  sealed.p_kind === 'file' ? { p_kind: 'file', p_attachment_id: sealed.p_attachment_id ?? null } : {}
+
+const baseParams = (sealed: SealedContent, sendAt: Date, replyTo: string | null) => ({
   p_conversation_id: sealed.p_conversation_id,
   p_client_msg_id: sealed.p_client_msg_id,
   p_ciphertext: sealed.p_ciphertext,
   p_nonce: sealed.p_nonce,
   p_sender_key_version: sealed.p_sender_key_version,
-  p_recipient_key_version: sealed.p_recipient_key_version,
   p_send_at: sendAt.toISOString(),
   p_reply_to: replyTo,
+  ...fileParams(sealed),
+})
+
+/** Parameter seru24_schedule_message dari hasil enkripsi pesan teks atau file (encryptText / encryptFile). */
+export const toScheduleParams = (sealed: SealedContent & { p_recipient_key_version: number }, sendAt: Date, replyTo: string | null) => ({
+  ...baseParams(sealed, sendAt, replyTo),
+  p_recipient_key_version: sealed.p_recipient_key_version,
 })
 
 /** Bentuk pesan biasa dari baris terjadwal, agar bisa dibuka (didekripsi) dengan fungsi dekripsi yang sama. */
@@ -135,7 +155,7 @@ export const scheduledAsMessage = (row: ScheduledRow, conversationId: string, my
   sender_id: myId,
   seq: 0,
   client_msg_id: row.client_msg_id,
-  kind: 'text' as const,
+  kind: row.kind ?? 'text',
   ciphertext: row.ciphertext,
   nonce: row.nonce,
   sender_key_version: row.sender_key_version,
@@ -154,6 +174,7 @@ export const scheduledFailureText = (row: Pick<ScheduledRow, 'error_code'>) =>
 export interface GroupScheduledRow {
   id: string
   client_msg_id: string
+  kind?: ScheduledKind
   ciphertext: string
   nonce: string
   sender_key_version: number
@@ -163,27 +184,10 @@ export interface GroupScheduledRow {
   error_code: string | null
 }
 
-/** Parameter seru24_schedule_group_message dari hasil enkripsi teks grup. */
-export const toGroupScheduleParams = (
-  sealed: {
-    p_conversation_id: string
-    p_client_msg_id: string
-    p_ciphertext: string
-    p_nonce: string
-    p_sender_key_version: number
-    p_key_epoch: number
-  },
-  sendAt: Date,
-  replyTo: string | null,
-) => ({
-  p_conversation_id: sealed.p_conversation_id,
-  p_client_msg_id: sealed.p_client_msg_id,
-  p_ciphertext: sealed.p_ciphertext,
-  p_nonce: sealed.p_nonce,
-  p_sender_key_version: sealed.p_sender_key_version,
+/** Parameter seru24_schedule_group_message dari hasil enkripsi teks atau file grup. */
+export const toGroupScheduleParams = (sealed: SealedContent & { p_key_epoch: number }, sendAt: Date, replyTo: string | null) => ({
+  ...baseParams(sealed, sendAt, replyTo),
   p_key_epoch: sealed.p_key_epoch,
-  p_send_at: sendAt.toISOString(),
-  p_reply_to: replyTo,
 })
 
 /** Bentuk pesan grup dari baris terjadwal, agar bisa dibuka dengan fungsi dekripsi grup yang sama. */
@@ -193,7 +197,7 @@ export const scheduledAsGroupMessage = (row: GroupScheduledRow, conversationId: 
   sender_id: myId,
   seq: 0,
   client_msg_id: row.client_msg_id,
-  kind: 'text' as const,
+  kind: row.kind ?? 'text',
   ciphertext: row.ciphertext,
   nonce: row.nonce,
   sender_key_version: row.sender_key_version,
@@ -204,3 +208,26 @@ export const scheduledAsGroupMessage = (row: GroupScheduledRow, conversationId: 
   deleted_at: null,
   expires_at: null,
 })
+
+/**
+ * Jadwalkan dokumen / pesan suara: file diunggah (terenkripsi) dulu, lalu pesan berisi kuncinya dijadwalkan. Bila
+ * penjadwalan ditolak atau gagal, file yang sudah terunggah langsung dihapus dari server (tidak menunggu pembersihan).
+ */
+export const scheduleUploadedFile = async <F extends { id: string }>(
+  upload: () => Promise<F>,
+  schedule: (file: F) => Promise<ScheduleResult>,
+  removeFile: (id: string) => Promise<unknown>,
+): Promise<ScheduleResult> => {
+  const file = await upload()
+  const discard = () => {
+    removeFile(file.id).catch(() => undefined)
+  }
+  try {
+    const result = await schedule(file)
+    if (!result.ok) discard()
+    return result
+  } catch (error) {
+    discard()
+    throw isMissingFunction(error) ? new Error(SCHEDULE_FILE_UNAVAILABLE) : error
+  }
+}

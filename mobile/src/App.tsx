@@ -18,10 +18,11 @@ import { NewGroupScreen } from './screens/NewGroupScreen';
 import { ShareScreen } from './screens/ShareScreen';
 import { NearbyChatScreen } from './screens/NearbyChatScreen';
 import { NearbyScreen } from './screens/NearbyScreen';
+import { DevicesScreen } from './screens/DevicesScreen';
 import { colors, isDarkMode, loadTheme, onThemeChange, themeVersion, ui } from './theme';
 
 // boot = membaca profil tersimpan (sekejap, layar kosong); loading = belum pernah masuk di perangkat ini
-type Screen = { name: 'boot' } | { name: 'loading' } | { name: 'auth' } | { name: 'list' } | { name: 'chat'; conversation: Conversation; share?: PendingShare } | { name: 'nearby' } | { name: 'nearbyChat'; userId: string } | { name: 'newGroup'; invite?: string } | { name: 'group'; groupId: string; share?: PendingShare } | { name: 'share'; share: PendingShare };
+type Screen = { name: 'boot' } | { name: 'loading' } | { name: 'auth' } | { name: 'list' } | { name: 'chat'; conversation: Conversation; share?: PendingShare } | { name: 'nearby' } | { name: 'devices' } | { name: 'nearbyChat'; userId: string } | { name: 'newGroup'; invite?: string } | { name: 'group'; groupId: string; share?: PendingShare } | { name: 'share'; share: PendingShare };
 
 const RETRY_MS = 15_000;
 
@@ -149,7 +150,7 @@ const App = () => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (screen.name === 'share') cancelShare();
       else if (screen.name === 'nearbyChat') setScreen({ name: 'nearby' });
-      else if (screen.name === 'nearby' || screen.name === 'newGroup') setScreen({ name: 'list' });
+      else if (screen.name === 'nearby' || screen.name === 'newGroup' || screen.name === 'devices') setScreen({ name: 'list' });
       else return false;
       return true;
     });
@@ -194,6 +195,7 @@ const App = () => {
             onOpenGroup={groupId => setScreen({ name: 'group', groupId })}
             onNewGroup={() => setScreen({ name: 'newGroup' })}
             onSignedOut={() => setScreen({ name: 'auth' })}
+            onOpenDevices={() => setScreen({ name: 'devices' })}
           />
         );
       case 'nearby':
@@ -204,6 +206,8 @@ const App = () => {
             onOpenContact={conversation => setScreen({ name: 'chat', conversation })}
           />
         );
+      case 'devices':
+        return <DevicesScreen onBack={() => setScreen({ name: 'list' })} />;
       case 'nearbyChat':
         return <NearbyChatScreen userId={screen.userId} onBack={() => setScreen({ name: 'nearby' })} />;
       case 'chat':

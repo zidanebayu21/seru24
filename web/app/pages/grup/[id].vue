@@ -2,7 +2,7 @@
 // Chat grup E2EE. Logika pesan (cache, pesan lama, balas, hapus, pin) ada di shared/group-chat-core.ts;
 // group key dibuka di perangkat ini (shared/group-core.ts) dan selalu dicek dengan key_check.
 import { MAX_TEXT_LENGTH } from '#shared/crypto'
-import { createTransferMeter, formatClockSeconds, isPreviewableImage, isVoiceFile, splitByFileLimit } from '#shared/file-core'
+import { createTransferMeter, formatClockSeconds, isPreviewableImage, isVoiceFile, safeFileName, splitByFileLimit } from '#shared/file-core'
 import { SCHEDULE_ERRORS, formatScheduleTime, scheduledFailureText, validateScheduleTime } from '#shared/schedule-core'
 import { CHAT_PREFETCH_OFFSET, bubbleStatus, formatClock, formatDayLabel, formatTime, isSameDay, replySnippet } from '#shared/chat-core'
 import { searchMessages } from '#shared/search-core'
@@ -233,11 +233,39 @@ const { dragging } = useFileDrop({
 const scheduleOpen = ref(false)
 const scheduleBusy = ref(false)
 const scheduleError = ref('')
+/** Dokumen / pesan suara yang akan dijadwalkan; null = jadwalkan teks di kotak tulis. */
+const scheduleAttachment = ref<{ file: File; label: string } | null>(null)
+const scheduleProgress = ref('')
+const scheduleFileInput = ref<HTMLInputElement | null>(null)
 
-const openSchedule = () => {
-  if (!draft.value.trim() || scheduleBusy.value || !group.value) return
+const openSchedule = (attachment: { file: File; label: string } | null = null) => {
+  if ((!attachment && !draft.value.trim()) || scheduleBusy.value || !group.value) return
+  scheduleAttachment.value = attachment
+  scheduleProgress.value = ''
   scheduleError.value = ''
   scheduleOpen.value = true
+}
+
+const closeSchedule = () => {
+  if (scheduleBusy.value) return
+  scheduleOpen.value = false
+  scheduleAttachment.value = null
+}
+
+/** Tombol jadwal saat kotak tulis kosong: pilih satu dokumen untuk dijadwalkan. */
+const onScheduleFilePicked = (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const [file] = Array.from(input.files ?? [])
+  input.value = ''
+  if (!file) return
+  const { allowed, message } = splitByFileLimit([file])
+  if (message) window.alert(message)
+  if (allowed[0]) openSchedule({ file: allowed[0], label: `📎 ${safeFileName(allowed[0].name)}` })
+}
+
+const scheduleRecording = async () => {
+  const file = await recorder.stop()
+  if (file) openSchedule({ file, label: '🎤 Pesan suara' })
 }
 
 const confirmSchedule = async (at: Date) => {
@@ -247,15 +275,21 @@ const confirmSchedule = async (at: Date) => {
     scheduleError.value = SCHEDULE_ERRORS[problem] ?? ''
     return
   }
+  const attachment = scheduleAttachment.value
+  const replyTo = replyingTo.value?.id ?? null
   scheduleBusy.value = true
   scheduleError.value = ''
   try {
-    const result = await chat.schedule(draft.value, at, replyingTo.value?.id ?? null)
+    const meter = createTransferMeter('Mengunggah')
+    const result = attachment
+      ? await chat.scheduleFile(() => uploadFile(id, attachment.file, (done, total) => { scheduleProgress.value = meter(done, total).label }), at, replyTo)
+      : await chat.schedule(draft.value, at, replyTo)
     if (!result.ok) {
       scheduleError.value = SCHEDULE_ERRORS[result.code ?? ''] ?? 'Gagal menjadwalkan pesan'
       return
     }
-    draft.value = ''
+    if (attachment) scheduleAttachment.value = null
+    else draft.value = ''
     replyingTo.value = null
     scheduleOpen.value = false
     info.value = 'Pesan dijadwalkan'
@@ -263,6 +297,7 @@ const confirmSchedule = async (at: Date) => {
     scheduleError.value = e instanceof Error && e.message ? e.message : 'Gagal menjadwalkan pesan'
   } finally {
     scheduleBusy.value = false
+    scheduleProgress.value = ''
   }
 }
 
@@ -688,6 +723,9 @@ const report = async () => {
       <span class="rec-dot" aria-hidden="true" />
       <span class="rec-time" aria-live="off">{{ formatClockSeconds(recorder.seconds.value) }}</span>
       <span class="rec-hint muted">Merekam…</span>
+      <button type="button" class="attach" aria-label="Jadwalkan pesan suara" title="Jadwalkan" :disabled="!online" @click="scheduleRecording">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+      </button>
       <button type="button" class="primary send" aria-label="Kirim pesan suara" @click="recorder.finish">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="M13 6l6 6-6 6" /></svg>
       </button>
@@ -695,6 +733,7 @@ const report = async () => {
     <form v-else class="composer row" @submit.prevent="send">
       <label for="group-file-input" class="sr-only">Lampirkan file</label>
       <input id="group-file-input" ref="fileInput" type="file" multiple hidden @change="onFilesPicked">
+      <input ref="scheduleFileInput" type="file" hidden aria-hidden="true" tabindex="-1" @change="onScheduleFilePicked">
       <button type="button" class="attach" aria-label="Kirim dokumen" :title="online ? 'Kirim dokumen (maks 50 MB per file)' : 'Butuh koneksi untuk mengirim dokumen'" :disabled="!online" @click="fileInput?.click()">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9" /></svg>
       </button>
@@ -706,9 +745,28 @@ const report = async () => {
         :maxlength="MAX_TEXT_LENGTH"
         placeholder="Tulis pesan"
         @keydown.enter.exact.prevent="send"
-        @keydown.alt.enter.prevent="openSchedule"
+        @keydown.alt.enter.prevent="openSchedule()"
       />
-      <button v-if="draft.trim()" type="button" class="attach" aria-label="Jadwalkan pesan" title="Jadwalkan pesan (Alt+Enter)" :disabled="scheduleBusy" @click="openSchedule">
+      <button
+        v-if="draft.trim()"
+        type="button"
+        class="attach"
+        aria-label="Jadwalkan pesan"
+        title="Jadwalkan pesan (Alt+Enter)"
+        :disabled="scheduleBusy"
+        @click="openSchedule()"
+      >
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+      </button>
+      <button
+        v-else
+        type="button"
+        class="attach"
+        aria-label="Jadwalkan dokumen"
+        title="Jadwalkan dokumen"
+        :disabled="scheduleBusy || !online"
+        @click="scheduleFileInput?.click()"
+      >
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
       </button>
       <button
@@ -725,7 +783,16 @@ const report = async () => {
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="M13 6l6 6-6 6" /></svg>
       </button>
     </form>
-    <ScheduleDialog :open="scheduleOpen" :busy="scheduleBusy" :error="scheduleError" @close="scheduleOpen = false" @pick="confirmSchedule" @invalid="(message) => { scheduleError = message }" />
+    <ScheduleDialog
+      :open="scheduleOpen"
+      :busy="scheduleBusy"
+      :error="scheduleError"
+      :subject="scheduleAttachment?.label"
+      :progress="scheduleProgress"
+      @close="closeSchedule"
+      @pick="confirmSchedule"
+      @invalid="(message) => { scheduleError = message }"
+    />
     <ForwardDialog :open="forwardOpen" :payload="forwardPayload" @close="forwardOpen = false" />
     <DropOverlay v-if="dragging" :target="title" />
   </main>

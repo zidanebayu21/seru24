@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   formatScheduleTime,
   fromLocalInputValue,
@@ -6,6 +6,9 @@ import {
   schedulePresets,
   scheduledAsMessage,
   scheduledFailureText,
+  scheduleUploadedFile,
+  SCHEDULE_FILE_UNAVAILABLE,
+  toGroupScheduleParams,
   toLocalInputValue,
   toScheduleParams,
   validateScheduleTime,
@@ -109,6 +112,40 @@ describe('toScheduleParams dan scheduledAsMessage', () => {
     }
     const message = scheduledAsMessage(row, 'c1', 'me')
     expect(message).toMatchObject({ sender_id: 'me', conversation_id: 'c1', kind: 'text', ciphertext: 'CT', deleted_at: null })
+  })
+})
+
+describe('jadwal file', () => {
+  const at = new Date('2026-12-08T01:00:00Z')
+
+  it('pesan file mengirim p_kind dan p_attachment_id (1-ke-1 dan grup)', () => {
+    const base = { p_conversation_id: 'c1', p_client_msg_id: 'm1', p_ciphertext: 'CT', p_nonce: 'N', p_sender_key_version: 2 }
+    const file = { ...base, p_kind: 'file', p_attachment_id: 'a1' }
+    expect(toScheduleParams({ ...file, p_recipient_key_version: 3 }, at, null)).toMatchObject({ p_kind: 'file', p_attachment_id: 'a1', p_recipient_key_version: 3 })
+    expect(toGroupScheduleParams({ ...file, p_key_epoch: 4 }, at, null)).toMatchObject({ p_kind: 'file', p_attachment_id: 'a1', p_key_epoch: 4 })
+    expect(toGroupScheduleParams({ ...base, p_key_epoch: 4 }, at, null)).not.toHaveProperty('p_kind')
+  })
+
+  it('baris file dibuka sebagai pesan kind file', () => {
+    const row: ScheduledRow = {
+      id: 's1', client_msg_id: 'm1', kind: 'file', ciphertext: 'CT', nonce: 'N', sender_key_version: 2, recipient_key_version: 3,
+      send_at: '2026-11-20T01:00:00Z', status: 'pending', error_code: null,
+    }
+    expect(scheduledAsMessage(row, 'c1', 'me').kind).toBe('file')
+  })
+
+  it('scheduleUploadedFile: sukses tidak menghapus file; ditolak atau fungsi belum ada menghapus file', async () => {
+    const removeFile = vi.fn(async () => undefined)
+    const upload = async () => ({ id: 'f1' })
+    expect(await scheduleUploadedFile(upload, async () => ({ ok: true }), removeFile)).toEqual({ ok: true })
+    expect(removeFile).not.toHaveBeenCalled()
+
+    expect(await scheduleUploadedFile(upload, async () => ({ ok: false, code: 'too_many' }), removeFile)).toMatchObject({ ok: false })
+    expect(removeFile).toHaveBeenCalledWith('f1')
+
+    removeFile.mockClear()
+    await expect(scheduleUploadedFile(upload, async () => { throw new Error('PGRST202') }, removeFile)).rejects.toThrow(SCHEDULE_FILE_UNAVAILABLE)
+    expect(removeFile).toHaveBeenCalledWith('f1')
   })
 })
 

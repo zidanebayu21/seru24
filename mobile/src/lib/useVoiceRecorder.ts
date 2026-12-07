@@ -27,6 +27,17 @@ export const useVoiceRecorder = (onFile: (file: PickedFile) => Promise<void>, on
     reset();
   }, [reset]);
 
+  /** Hentikan rekaman dan kembalikan filenya tanpa mengirim (mis. untuk dijadwalkan); pemanggil menghapus salinannya. */
+  const stop = useCallback(async (): Promise<PickedFile | null> => {
+    reset();
+    try {
+      return await stopRecording();
+    } catch (error) {
+      onError(error instanceof Error && error.message ? error.message : 'Rekaman gagal');
+      return null;
+    }
+  }, [onError, reset]);
+
   const finish = useCallback(async () => {
     reset();
     try {
@@ -57,5 +68,5 @@ export const useVoiceRecorder = (onFile: (file: PickedFile) => Promise<void>, on
 
   useEffect(() => cancel, [cancel]);
 
-  return { recording, seconds, available: canRecord(), start, cancel, finish };
+  return { recording, seconds, available: canRecord(), start, cancel, finish, stop };
 };

@@ -18,7 +18,7 @@ import {
 } from './chat-core'
 import { randomId } from './crypto'
 import { isVoiceFile, safeFileName, type FileMessageBody } from './file-core'
-import { scheduledAsGroupMessage, toGroupScheduleParams, type GroupScheduledRow, type ScheduleResult } from './schedule-core'
+import { scheduledAsGroupMessage, scheduleUploadedFile, toGroupScheduleParams, type GroupScheduledRow, type ScheduleResult } from './schedule-core'
 import type { GroupMessage, GroupResult } from './group-core'
 import { MAX_PINS, addPin, canPin, parsePins, pinsNewestFirst, pinsStorageKey, prunePins, removePin } from './pin-core'
 
@@ -366,12 +366,9 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     emit()
   }
 
-  /** Jadwalkan teks: dienkripsi dengan group key epoch aktif; epoch yang basi diperbarui lalu dicoba sekali lagi. */
-  const schedule = async (text: string, at: Date, replyTo: string | null = null): Promise<ScheduleResult> => {
-    const clean = text.trim()
-    if (!clean) return { ok: false, code: 'invalid_input' }
-    const attempt = async () =>
-      deps.rpc<ScheduleResult>('seru24_schedule_group_message', toGroupScheduleParams(await deps.groups.encryptText(conversationId, deps.epoch(), clean), at, replyTo))
+  /** Enkripsi dengan group key epoch aktif lalu jadwalkan; epoch yang basi diperbarui lalu dicoba sekali lagi. */
+  const scheduleSealed = async (seal: () => Promise<Parameters<typeof toGroupScheduleParams>[0]>, at: Date, replyTo: string | null) => {
+    const attempt = async () => deps.rpc<ScheduleResult>('seru24_schedule_group_message', toGroupScheduleParams(await seal(), at, replyTo))
     let result = await attempt()
     if (!result.ok && (result.code === 'stale_epoch' || result.code === 'stale_key')) {
       await deps.refreshEpoch()
@@ -380,6 +377,24 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     if (result.ok) await refreshScheduled()
     return result
   }
+
+  /** Jadwalkan teks. */
+  const schedule = async (text: string, at: Date, replyTo: string | null = null): Promise<ScheduleResult> => {
+    const clean = text.trim()
+    if (!clean) return { ok: false, code: 'invalid_input' }
+    return scheduleSealed(() => deps.groups.encryptText(conversationId, deps.epoch(), clean), at, replyTo)
+  }
+
+  /**
+   * Jadwalkan dokumen / pesan suara: upload mengenkripsi dan mengunggah file sekarang, pesan berisi kuncinya dilepas
+   * server pada waktunya. File dihapus dari server bila penjadwalan gagal.
+   */
+  const scheduleFile = (upload: () => Promise<FileMessageBody>, at: Date, replyTo: string | null = null): Promise<ScheduleResult> =>
+    scheduleUploadedFile(
+      upload,
+      (file) => scheduleSealed(() => deps.groups.encryptFile(conversationId, deps.epoch(), file), at, replyTo),
+      (id) => deps.deleteRemoteFile?.(id) ?? Promise.resolve(),
+    )
 
   /** Batalkan (atau buang dari daftar bila sudah gagal) satu jadwal. */
   const cancelScheduled = async (id: string): Promise<boolean> => {
@@ -572,6 +587,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     send,
     sendFile,
     schedule,
+    scheduleFile,
     cancelScheduled,
     refreshScheduled,
     remove,

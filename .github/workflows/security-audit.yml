@@ -1,0 +1,37 @@
+name: Security Audit
+
+# npm audit (CVE/GHSA dari GitHub Advisory Database) untuk web dan mobile: tiap Senin, saat lockfile berubah,
+# dan manual. Gagal hanya untuk tingkat high/critical, supaya temuan moderate tidak menghentikan deploy tetapi tetap
+# terlihat di log. Rujukan: OWASP ASVS 4.0.3 V14.2.1, OWASP Top 10 A06:2021, NIST SP 800-218 RV.1.1.
+on:
+  schedule:
+    - cron: '0 2 * * 1'
+  push:
+    paths:
+      - 'web/package-lock.json'
+      - 'mobile/package-lock.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  npm-audit:
+    name: npm audit (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [web, mobile]
+    defaults:
+      run:
+        working-directory: ${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Semua temuan (informasi)
+        run: npm audit || true
+      - name: Gagal bila ada high/critical
+        run: npm audit --audit-level=high

@@ -25,6 +25,7 @@ import { UserSuggest } from '../components/UserSuggest';
 import { useVoiceRecorder } from '../lib/useVoiceRecorder';
 import { ImagePreview, releaseImagePreviews } from '../components/ImagePreview';
 import { ScheduleSheet } from '../components/ScheduleSheet';
+import { pickScheduleAttachment, useScheduleAttachment, type ScheduleAttachment } from '../lib/scheduleAttachment';
 import { VoiceBubble } from '../components/VoiceBubble';
 import { onVoiceState, pauseVoice, playVoice, resumeVoice, stopVoice, type VoiceState } from '../lib/audio';
 import { deleteCachedFile, downloadFile, findSavedFile, openSavedFile, uploadFile, type PickedFile } from '../lib/files';
@@ -84,6 +85,9 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [scheduleError, setScheduleError] = useState('');
+  const scheduleFile = useScheduleAttachment();
+  // tombol ⏰ saat kotak tulis kosong: lampiran yang dipilih dijadwalkan, bukan langsung dikirim
+  const [attachForSchedule, setAttachForSchedule] = useState(false);
   const [presenceState, setPresenceState] = useState<GroupPresence>(EMPTY_GROUP_PRESENCE);
   const presenceRef = useRef<ReturnType<typeof openGroupPresence>>(null);
   const [changedKeys, setChangedKeys] = useState<string[]>([]);
@@ -222,10 +226,20 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
     }
   };
 
-  const openSchedule = () => {
-    if (!draft.trim() || !groupRef.current) return;
+  const openSchedule = (attachment: ScheduleAttachment | null = null) => {
+    if ((!attachment && !draft.trim()) || !groupRef.current) {
+      if (attachment) discardIfTemporary(attachment.file);
+      return;
+    }
+    scheduleFile.hold(attachment);
     setScheduleError('');
     setScheduleOpen(true);
+  };
+
+  const closeSchedule = () => {
+    if (scheduleBusy) return;
+    setScheduleOpen(false);
+    scheduleFile.release();
   };
 
   /** Jadwalkan draf: dienkripsi dengan group key epoch aktif; server melepasnya pada waktunya. */
@@ -236,21 +250,32 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
       setScheduleError(SCHEDULE_ERRORS[problem] ?? '');
       return;
     }
+    const attachment = scheduleFile.attachment;
+    const replyTo = replyingTo?.id ?? null;
     setScheduleBusy(true);
     setScheduleError('');
     try {
-      const result = await chat.schedule(draft, at, replyingTo?.id ?? null);
+      const meter = createTransferMeter('Mengunggah');
+      const result = attachment
+        ? await chat.scheduleFile(
+          () => uploadFile(groupId, attachment.file, (done, total) => scheduleFile.setProgress(meter(done, total).label)),
+          at,
+          replyTo,
+        )
+        : await chat.schedule(draft, at, replyTo);
       if (!result.ok) {
         setScheduleError(SCHEDULE_ERRORS[result.code ?? ''] ?? 'Gagal menjadwalkan pesan');
         return;
       }
-      setDraft('');
+      if (attachment) scheduleFile.release();
+      else setDraft('');
       setReplyingTo(null);
       setScheduleOpen(false);
       setInfo('Pesan dijadwalkan');
     } catch (e) {
       setScheduleError(e instanceof Error && e.message ? e.message : 'Gagal menjadwalkan pesan');
     } finally {
+      scheduleFile.setProgress('');
       setScheduleBusy(false);
     }
   };
@@ -299,6 +324,12 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
     }
     setError('');
     try {
+      if (attachForSchedule) {
+        setAttachForSchedule(false);
+        const chosen = await pickScheduleAttachment(kind);
+        if (chosen) openSchedule(chosen);
+        return;
+      }
       const picked = await pickAttachments(kind);
       await sendPickedFiles(picked);
       picked.forEach(discardIfTemporary);
@@ -767,17 +798,33 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
         ) : null}
       </PopupMenu>
       <ForwardSheet payload={forwardPayload} onClose={() => setForwardPayload(null)} />
-      <AttachMenu open={attachOpen} onClose={() => setAttachOpen(false)} onPick={kind => void attachFiles(kind)} />
+      <AttachMenu
+        open={attachOpen}
+        onClose={() => {
+          setAttachOpen(false);
+          setAttachForSchedule(false);
+        }}
+        onPick={kind => void attachFiles(kind)}
+      />
       <ScheduleSheet
         open={scheduleOpen}
         busy={scheduleBusy}
         error={scheduleError}
-        onClose={() => setScheduleOpen(false)}
+        subject={scheduleFile.attachment?.label}
+        progress={scheduleFile.progress}
+        onClose={closeSchedule}
         onPick={at => void confirmSchedule(at)}
         onInvalid={setScheduleError}
       />
       {recorder.recording ? (
-        <RecordingBar seconds={recorder.seconds} onCancel={recorder.cancel} onSend={() => void recorder.finish()} />
+        <RecordingBar
+          seconds={recorder.seconds}
+          onCancel={recorder.cancel}
+          onSend={() => void recorder.finish()}
+          onSchedule={() => {
+            recorder.stop().then(file => file && openSchedule({ file, label: '🎤 Pesan suara' })).catch(() => undefined);
+          }}
+        />
       ) : (
       <View style={ui.row}>
         <Button label="📎" variant="plain" disabled={!online} onPress={() => setAttachOpen(true)} />
@@ -791,7 +838,20 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
           multiline
           accessibilityLabel="Pesan"
         />
-        {draft.trim() ? <Button label="⏰" variant="plain" onPress={openSchedule} /> : null}
+        <Button
+          label="⏰"
+          variant="plain"
+          disabled={!draft.trim() && !online}
+          onPress={() => {
+            if (draft.trim()) {
+              openSchedule();
+              return;
+            }
+            // kotak tulis kosong: pilih dokumen / foto untuk dijadwalkan
+            setAttachForSchedule(true);
+            setAttachOpen(true);
+          }}
+        />
         {!draft.trim() && recorder.available ? (
           <Button label="🎤" disabled={!online} onPress={() => void recorder.start()} />
         ) : (

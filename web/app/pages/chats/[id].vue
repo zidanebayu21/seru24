@@ -30,6 +30,7 @@ import {
   parseClockInput,
   schedulePresets,
   scheduledAsMessage,
+  scheduleUploadedFile,
   scheduledFailureText,
   toLocalInputValue,
   toScheduleParams,
@@ -577,6 +578,10 @@ const scheduleCustom = ref('')
 const scheduleClock = ref('')
 const scheduledItems = ref<Array<{ row: ScheduledRow; text: string | null }>>([])
 const schedulePresetList = computed(() => (scheduleOpen.value ? schedulePresets(new Date()) : []))
+/** Dokumen / pesan suara yang akan dijadwalkan; null = jadwalkan teks di kotak tulis. */
+const scheduleAttachment = ref<{ file: File; label: string } | null>(null)
+const scheduleProgress = ref('')
+const scheduleFileInput = ref<HTMLInputElement | null>(null)
 
 const loadScheduled = async () => {
   const myId = account.me?.id ?? ''
@@ -591,12 +596,25 @@ const loadScheduled = async () => {
   }
 }
 
-const openSchedule = () => {
-  if (!draft.value.trim() || !conversation.value || keyStatus.value.status === 'missing' || scheduleBusy.value) return
+const openSchedule = (attachment: { file: File; label: string } | null = null) => {
+  if ((!attachment && !draft.value.trim()) || !conversation.value || keyStatus.value.status === 'missing' || scheduleBusy.value) return
+  scheduleAttachment.value = attachment
+  scheduleProgress.value = ''
   scheduleError.value = ''
   scheduleClock.value = ''
   scheduleCustom.value = toLocalInputValue(schedulePresets(new Date())[0]!.at)
   scheduleOpen.value = true
+}
+
+/** Enkripsi lalu jadwalkan; kunci lawan yang berubah diperiksa ulang lalu dicoba sekali lagi. */
+const scheduleSealed = async (seal: (retry: boolean) => Promise<Parameters<typeof toScheduleParams>[0]>, at: Date, replyTo: string | null) => {
+  const attempt = async (retry: boolean) => rpc<ScheduleResult>('seru24_schedule_message', toScheduleParams(await seal(retry), at, replyTo))
+  let result = await attempt(false)
+  if (result.code === 'stale_key') {
+    keyStatus.value = await checkPeerKey(peerId())
+    result = await attempt(true)
+  }
+  return result
 }
 
 const confirmSchedule = async (at: Date | null) => {
@@ -607,22 +625,25 @@ const confirmSchedule = async (at: Date | null) => {
     return
   }
   const text = draft.value.trim()
+  const attachment = scheduleAttachment.value
   const replyTo = replyingTo.value?.id ?? null
   scheduleBusy.value = true
   scheduleError.value = ''
   try {
-    const attempt = async (retry: boolean) =>
-      rpc<ScheduleResult>('seru24_schedule_message', toScheduleParams(await encryptText(conversationId, peerId(), text, retry), at, replyTo))
-    let result = await attempt(false)
-    if (result.code === 'stale_key') {
-      keyStatus.value = await checkPeerKey(peerId())
-      result = await attempt(true)
-    }
+    const meter = createTransferMeter('Mengunggah')
+    const result = attachment
+      ? await scheduleUploadedFile(
+        () => uploadFile(conversationId, attachment.file, (done, total) => { scheduleProgress.value = meter(done, total).label }),
+        (meta) => scheduleSealed((retry) => encryptFile(conversationId, peerId(), meta, retry), at, replyTo),
+        deleteRemoteFile,
+      )
+      : await scheduleSealed((retry) => encryptText(conversationId, peerId(), text, retry), at, replyTo)
     if (!result.ok) {
       scheduleError.value = SCHEDULE_ERRORS[result.code ?? ''] ?? 'Gagal menjadwalkan pesan'
       return
     }
-    draft.value = ''
+    if (attachment) scheduleAttachment.value = null
+    else draft.value = ''
     replyingTo.value = null
     scheduleOpen.value = false
     await loadScheduled()
@@ -630,7 +651,25 @@ const confirmSchedule = async (at: Date | null) => {
     scheduleError.value = e instanceof Error && e.message ? e.message : 'Gagal menjadwalkan pesan'
   } finally {
     scheduleBusy.value = false
+    scheduleProgress.value = ''
   }
+}
+
+const closeSchedule = () => {
+  if (scheduleBusy.value) return
+  scheduleOpen.value = false
+  scheduleAttachment.value = null
+}
+
+/** Tekan lama tombol lampiran: pilih satu dokumen untuk dijadwalkan. */
+const onScheduleFilePicked = (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const [file] = [...(input.files ?? [])]
+  input.value = ''
+  if (!file) return
+  const { allowed, message } = splitByFileLimit([file])
+  if (message) window.alert(message)
+  if (allowed[0]) openSchedule({ file: allowed[0], label: `📎 ${safeFileName(allowed[0].name)}` })
 }
 
 const confirmScheduleClock = () => {
@@ -653,18 +692,27 @@ const clearLongPress = () => {
   if (longPressTimer) clearTimeout(longPressTimer)
   longPressTimer = null
 }
-const startLongPress = () => {
+const startLongPress = (action: () => void = () => openSchedule()) => {
   clearLongPress()
   longPressed = false
   longPressTimer = setTimeout(() => {
     longPressed = true
-    openSchedule()
+    action()
   }, LONG_PRESS_MS)
 }
-const onSendClick = (event: Event) => {
-  if (!longPressed) return
+/** true bila klik ini sisa tekan lama (jadwal sudah dibuka), sehingga aksi klik biasa dilewati. */
+const consumeLongPress = (event: Event) => {
+  if (!longPressed) return false
   longPressed = false
   event.preventDefault()
+  return true
+}
+const onSendClick = (event: Event) => {
+  consumeLongPress(event)
+}
+const pickScheduleFile = () => scheduleFileInput.value?.click()
+const onAttachClick = (event: Event) => {
+  if (!consumeLongPress(event)) fileInput.value?.click()
 }
 // pesan terjadwal yang sudah terkirim hilang dari daftar tanpa perlu membuka ulang chat
 let scheduledTimer: ReturnType<typeof setInterval> | null = null
@@ -919,6 +967,15 @@ const finishRecording = async () => {
   resetRecording()
   const file = await current.stop()
   if (file) await sendFile(file, 'Pesan suara')
+}
+
+/** Hentikan rekaman lalu buka jadwal untuk pesan suara itu. */
+const scheduleRecording = async () => {
+  const current = recorder
+  if (!current) return
+  resetRecording()
+  const file = await current.stop()
+  if (file) openSchedule({ file, label: 'Pesan suara' })
 }
 
 interface Player {
@@ -1324,6 +1381,9 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
       <span class="rec-dot" aria-hidden="true" />
       <span class="rec-time" aria-live="off">{{ formatClockSeconds(recordSeconds) }}</span>
       <span class="rec-hint muted">Merekam…</span>
+      <button type="button" class="attach" aria-label="Jadwalkan pesan suara" title="Jadwalkan" @click="scheduleRecording">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 2.5" /><path d="M5 3L2 6" /><path d="M19 3l3 3" /></svg>
+      </button>
       <button type="button" class="primary send" aria-label="Kirim pesan suara" @click="finishRecording">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="M13 6l6 6-6 6" /></svg>
       </button>
@@ -1331,13 +1391,19 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
     <form v-else class="composer row" @submit.prevent="send">
       <label for="chat-file-input" class="sr-only">Lampirkan file</label>
       <input id="chat-file-input" ref="fileInput" type="file" multiple hidden @change="onFilesPicked">
+      <input ref="scheduleFileInput" type="file" hidden aria-hidden="true" tabindex="-1" @change="onScheduleFilePicked">
       <button
         type="button"
         class="attach"
         aria-label="Kirim dokumen"
-        title="Kirim dokumen (maks 50 MB per file)"
+        title="Kirim dokumen (maks 50 MB per file), tekan lama untuk jadwalkan"
         :disabled="keyStatus.status === 'missing' || conversation.peer_blocked"
-        @click="fileInput?.click()"
+        @pointerdown="startLongPress(pickScheduleFile)"
+        @pointerup="clearLongPress"
+        @pointerleave="clearLongPress"
+        @pointercancel="clearLongPress"
+        @click="onAttachClick"
+        @contextmenu.prevent="pickScheduleFile"
       >
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9" /></svg>
       </button>
@@ -1350,7 +1416,7 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
         placeholder="Tulis pesan"
         :disabled="keyStatus.status === 'missing' || conversation.peer_blocked"
         @keydown.enter.exact.prevent="send"
-        @keydown.alt.enter.prevent="openSchedule"
+        @keydown.alt.enter.prevent="openSchedule()"
         @input="presence?.notifyTyping()"
       />
       <button
@@ -1371,21 +1437,22 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
         aria-label="Kirim pesan"
         title="Klik untuk kirim, tekan lama untuk jadwalkan"
         :disabled="!draft.trim() || keyStatus.status === 'missing'"
-        @pointerdown="startLongPress"
+        @pointerdown="startLongPress()"
         @pointerup="clearLongPress"
         @pointerleave="clearLongPress"
         @pointercancel="clearLongPress"
         @click="onSendClick"
-        @contextmenu.prevent="openSchedule"
+        @contextmenu.prevent="openSchedule()"
       >
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="M13 6l6 6-6 6" /></svg>
       </button>
     </form>
     <ForwardDialog :open="forwardOpen" :payload="forwardPayload" @close="forwardOpen = false" />
-    <div v-if="scheduleOpen" class="schedule-backdrop" @click.self="scheduleOpen = false" @keydown.esc="scheduleOpen = false">
+    <div v-if="scheduleOpen" class="schedule-backdrop" @click.self="closeSchedule" @keydown.esc="closeSchedule">
       <div class="schedule-card" role="dialog" aria-modal="true" aria-labelledby="schedule-title">
-        <h2 id="schedule-title">Jadwalkan pesan</h2>
-        <p class="muted">Pesan tetap terenkripsi; server hanya menyimpannya sampai waktu kirim.</p>
+        <h2 id="schedule-title">{{ scheduleAttachment ? 'Jadwalkan file' : 'Jadwalkan pesan' }}</h2>
+        <p v-if="scheduleAttachment" class="schedule-file">{{ scheduleAttachment.label }}</p>
+        <p class="muted">{{ scheduleAttachment ? 'File dienkripsi dan diunggah sekarang, dikirim pada waktunya.' : 'Pesan tetap terenkripsi; server hanya menyimpannya sampai waktu kirim.' }}</p>
         <div class="schedule-presets">
           <button v-for="preset in schedulePresetList" :key="preset.label" type="button" :disabled="scheduleBusy" @click="confirmSchedule(preset.at)">
             <strong>{{ preset.label }}</strong>
@@ -1402,8 +1469,9 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
           <input id="schedule-clock" v-model="scheduleClock" inputmode="numeric" placeholder="20.30" class="grow" @keydown.enter.prevent="confirmScheduleClock">
           <button type="button" :disabled="scheduleBusy" @click="confirmScheduleClock">Atur</button>
         </div>
+        <p v-if="scheduleProgress" class="muted" role="status">{{ scheduleProgress }}</p>
         <p v-if="scheduleError" class="error" role="alert">{{ scheduleError }}</p>
-        <button type="button" class="ghost" @click="scheduleOpen = false">Batal</button>
+        <button type="button" class="ghost" :disabled="scheduleBusy" @click="closeSchedule">Batal</button>
       </div>
     </div>
   </main>
@@ -1588,6 +1656,7 @@ onMounted(() => load().then(() => loadScheduled()).catch(() => { error.value = '
 .schedule-presets { display: grid; gap: 6px; }
 .schedule-presets button { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; text-align: left; }
 .schedule-card .grow { flex: 1; min-width: 0; }
+.schedule-card .schedule-file { font-weight: 600; overflow-wrap: anywhere; }
 .drop {
   position: fixed;
   inset: 0;

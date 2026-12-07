@@ -43,6 +43,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
   route('auth/forgot-password', 'POST', 'envelope', { fields: ['identifier'] }),
   route('auth/login', 'POST', 'envelope', { fields: ['identifier', 'auth_secret', ...NATIVE] }),
   route('auth/logout', 'POST', 'envelope', { fields: ['access_token'] }),
+  route('auth/logout-others', 'POST', 'envelope', { fields: ['access_token'] }),
   route('auth/prelogin', 'POST', 'envelope', { fields: ['identifier'] }),
   route('auth/refresh', 'POST', 'envelope', { fields: [...NATIVE, 'refresh_token'] }),
   route('auth/register', 'POST', 'envelope', {

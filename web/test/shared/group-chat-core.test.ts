@@ -238,6 +238,26 @@ describe('createGroupChat', () => {
     void chat
   })
 
+  it('jadwalkan file: pesan kind file dengan id lampiran; ditolak = file dihapus dari server', async () => {
+    const deleteRemoteFile = vi.fn(async () => undefined)
+    const { chat, rpc } = setup([], { deleteRemoteFile })
+    let reply: { ok: boolean; code?: string } = { ok: true }
+    rpc.mockImplementation(async (fn: string) => {
+      if (fn === 'seru24_list_group_scheduled') return []
+      return fn === 'seru24_schedule_group_message' ? reply : null
+    })
+    await chat.init()
+    const at = new Date('2026-12-08T01:00:00Z')
+    expect((await chat.scheduleFile(async () => FILE, at)).ok).toBe(true)
+    const call = rpc.mock.calls.find(([fn]) => fn === 'seru24_schedule_group_message')![1]
+    expect(call).toMatchObject({ p_kind: 'file', p_attachment_id: FILE.id, p_send_at: at.toISOString() })
+    expect(deleteRemoteFile).not.toHaveBeenCalled()
+
+    reply = { ok: false, code: 'too_many' }
+    expect((await chat.scheduleFile(async () => FILE, at)).ok).toBe(false)
+    expect(deleteRemoteFile).toHaveBeenCalledWith(FILE.id)
+  })
+
   it('kirim: stale_epoch memperbarui epoch lalu mencoba sekali lagi', async () => {
     const calls: number[] = []
     const { chat, deps, rpc } = setup([], {})

@@ -10,10 +10,14 @@ interface Props {
   onClose: () => void;
   onPick: (at: Date) => void;
   onInvalid: (message: string) => void;
+  /** Nama file / "Pesan suara" bila yang dijadwalkan lampiran. */
+  subject?: string;
+  /** Status unggah lampiran. */
+  progress?: string;
 }
 
 /** Pilihan waktu kirim terjadwal: pilihan cepat atau jam yang diketik (hari ini bila belum lewat, selain itu besok). */
-export const ScheduleSheet = ({ open, busy, error, onClose, onPick, onInvalid }: Props) => {
+export const ScheduleSheet = ({ open, busy, error, onClose, onPick, onInvalid, subject, progress }: Props) => {
   const [clock, setClock] = useState('');
   // dihitung ulang tiap sheet dibuka agar "dalam 1 jam" dan "nanti malam" mengikuti waktu sekarang
   const presets = useMemo(() => (open ? schedulePresets(new Date()) : []), [open]);
@@ -28,8 +32,13 @@ export const ScheduleSheet = ({ open, busy, error, onClose, onPick, onInvalid }:
     <Modal transparent visible={open} animationType="fade" onRequestClose={onClose}>
       <Pressable style={styles.backdrop} onPress={onClose}>
         <Pressable style={styles.card} onPress={() => undefined}>
-          <Text style={styles.title}>Jadwalkan pesan</Text>
-          <Text style={ui.muted}>Pesan tetap terenkripsi; server hanya menyimpannya sampai waktu kirim.</Text>
+          <Text style={styles.title}>{subject ? 'Jadwalkan file' : 'Jadwalkan pesan'}</Text>
+          {subject ? <Text style={{ color: colors.text, fontWeight: '600' }}>{subject}</Text> : null}
+          <Text style={ui.muted}>
+            {subject
+              ? 'File dienkripsi dan diunggah sekarang, dikirim pada waktunya.'
+              : 'Pesan tetap terenkripsi; server hanya menyimpannya sampai waktu kirim.'}
+          </Text>
           {presets.map(preset => (
             <Pressable
               key={preset.label}
@@ -57,8 +66,9 @@ export const ScheduleSheet = ({ open, busy, error, onClose, onPick, onInvalid }:
               <Text style={{ color: colors.accentText, fontWeight: '700' }}>Atur</Text>
             </Pressable>
           </View>
+          {progress ? <Text style={ui.muted}>{progress}</Text> : null}
           {error ? <Text style={{ color: colors.danger }}>{error}</Text> : null}
-          <Pressable accessibilityRole="button" onPress={onClose} style={{ alignSelf: 'flex-end', padding: 6 }}>
+          <Pressable accessibilityRole="button" disabled={busy} onPress={onClose} style={{ alignSelf: 'flex-end', padding: 6 }}>
             <Text style={{ color: colors.muted, fontWeight: '600' }}>Batal</Text>
           </Pressable>
         </Pressable>

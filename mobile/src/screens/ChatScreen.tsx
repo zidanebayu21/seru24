@@ -32,6 +32,7 @@ import {
   SCHEDULE_ERRORS,
   formatScheduleTime,
   scheduledAsMessage,
+  scheduleUploadedFile,
   scheduledFailureText,
   toScheduleParams,
   validateScheduleTime,
@@ -86,6 +87,7 @@ import { RecordingBar } from '../components/RecordingBar';
 import { clearShared, type PendingShare } from '../lib/share';
 import { ScheduleSheet } from '../components/ScheduleSheet';
 import { useVoiceRecorder } from '../lib/useVoiceRecorder';
+import { pickScheduleAttachment, useScheduleAttachment, type ScheduleAttachment } from '../lib/scheduleAttachment';
 import { MenuItem, PopupMenu } from '../components/PopupMenu';
 import { colors, themed, ui } from '../theme';
 
@@ -185,6 +187,9 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [scheduleError, setScheduleError] = useState('');
+  const scheduleFile = useScheduleAttachment();
+  // "+" ditekan lama: lampiran yang dipilih dijadwalkan, bukan langsung dikirim
+  const [attachForSchedule, setAttachForSchedule] = useState(false);
   const [scheduled, setScheduled] = useState<Array<{ row: ScheduledRow; text: string | null }>>([]);
   const scheduledCount = scheduled.length;
   const loadScheduled = useCallback(async () => {
@@ -673,10 +678,31 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
     }
   };
 
-  const openSchedule = () => {
-    if (!draft.trim() || cannotSend || scheduleBusy) return;
+  const openSchedule = (attachment: ScheduleAttachment | null = null) => {
+    if ((!attachment && !draft.trim()) || cannotSend || scheduleBusy) {
+      if (attachment) discardIfTemporary(attachment.file);
+      return;
+    }
+    scheduleFile.hold(attachment);
     setScheduleError('');
     setScheduleOpen(true);
+  };
+
+  const closeSchedule = () => {
+    if (scheduleBusy) return;
+    setScheduleOpen(false);
+    scheduleFile.release();
+  };
+
+  /** Enkripsi lalu jadwalkan; kunci lawan yang berubah diperiksa ulang lalu dicoba sekali lagi. */
+  const scheduleSealed = async (seal: (retry: boolean) => Promise<Parameters<typeof toScheduleParams>[0]>, at: Date, replyTo: string | null) => {
+    const attempt = async (retry: boolean) => rpc<ScheduleResult>('seru24_schedule_message', toScheduleParams(await seal(retry), at, replyTo));
+    let result = await attempt(false);
+    if (result.code === 'stale_key') {
+      setKeyStatus(await e2ee.checkPeerKey(peerId));
+      result = await attempt(true);
+    }
+    return result;
   };
 
   const confirmSchedule = async (at: Date) => {
@@ -687,28 +713,32 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
       return;
     }
     const text = draft.trim();
+    const attachment = scheduleFile.attachment;
     const replyTo = replyingTo?.id ?? null;
     setScheduleBusy(true);
     setScheduleError('');
     try {
-      const attempt = async (retry: boolean) =>
-        rpc<ScheduleResult>('seru24_schedule_message', toScheduleParams(await e2ee.encryptText(conversation.id, peerId, text, retry), at, replyTo));
-      let result = await attempt(false);
-      if (result.code === 'stale_key') {
-        setKeyStatus(await e2ee.checkPeerKey(peerId));
-        result = await attempt(true);
-      }
+      const meter = createTransferMeter('Mengunggah');
+      const result = attachment
+        ? await scheduleUploadedFile(
+          () => uploadFile(conversation.id, attachment.file, (done, total) => scheduleFile.setProgress(meter(done, total).label)),
+          meta => scheduleSealed(retry => e2ee.encryptFile(conversation.id, peerId, meta, retry), at, replyTo),
+          deleteRemoteFile,
+        )
+        : await scheduleSealed(retry => e2ee.encryptText(conversation.id, peerId, text, retry), at, replyTo);
       if (!result.ok) {
         setScheduleError(SCHEDULE_ERRORS[result.code ?? ''] ?? 'Gagal menjadwalkan pesan');
         return;
       }
-      setDraft('');
+      if (attachment) scheduleFile.release();
+      else setDraft('');
       setReplyingTo(null);
       setScheduleOpen(false);
       await loadScheduled();
     } catch (e) {
       setScheduleError(e instanceof Error && e.message ? e.message : 'Gagal menjadwalkan pesan');
     } finally {
+      scheduleFile.setProgress('');
       setScheduleBusy(false);
     }
   };
@@ -797,6 +827,13 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
 
   const attachFiles = async (kind: AttachKind) => {
     setError('');
+    if (attachForSchedule) {
+      setAttachForSchedule(false);
+      await pickScheduleAttachment(kind)
+        .then(picked => picked && openSchedule(picked))
+        .catch(e => setError(e instanceof Error && e.message ? e.message : 'Lampiran gagal diambil'));
+      return;
+    }
     try {
       const picked = await pickAttachments(kind);
       // file di atas batas tidak dibuat sebagai pesan (tidak bisa dihapus dari daftar): cukup popup
@@ -1364,16 +1401,29 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
       ) : null}
       {recorder.recording ? (
         <View style={styles.composer}>
-          <RecordingBar seconds={recorder.seconds} onCancel={recorder.cancel} onSend={() => void recorder.finish()} />
+          <RecordingBar
+            seconds={recorder.seconds}
+            onCancel={recorder.cancel}
+            onSend={() => void recorder.finish()}
+            onSchedule={() => {
+              recorder.stop().then(file => file && openSchedule({ file, label: '🎤 Pesan suara' })).catch(() => undefined);
+            }}
+          />
         </View>
       ) : (
       <View style={styles.composer}>
         <View style={styles.composerPill}>
           <Pressable
             onPress={() => setAttachOpen(true)}
+            onLongPress={() => {
+              setAttachForSchedule(true);
+              setAttachOpen(true);
+            }}
+            delayLongPress={450}
             disabled={cannotSend}
             accessibilityRole="button"
             accessibilityLabel="Lampirkan file, foto, atau kamera (maks 50 MB per file)"
+            accessibilityHint="Tekan lama untuk menjadwalkan lampiran"
             hitSlop={6}
             style={[styles.roundButton, { opacity: cannotSend ? 0.4 : 1 }]}>
             <Text style={{ fontSize: 26, lineHeight: 28, color: colors.muted }}>+</Text>
@@ -1400,7 +1450,7 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
           ) : (
             <Pressable
               onPress={send}
-              onLongPress={openSchedule}
+              onLongPress={() => openSchedule()}
               delayLongPress={450}
               disabled={!draft.trim() || cannotSend}
               accessibilityRole="button"
@@ -1414,12 +1464,21 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
       </View>
       )}
       <ForwardSheet payload={forwardPayload} onClose={() => setForwardPayload(null)} />
-      <AttachMenu open={attachOpen} onClose={() => setAttachOpen(false)} onPick={kind => void attachFiles(kind)} />
+      <AttachMenu
+        open={attachOpen}
+        onClose={() => {
+          setAttachOpen(false);
+          setAttachForSchedule(false);
+        }}
+        onPick={kind => void attachFiles(kind)}
+      />
       <ScheduleSheet
         open={scheduleOpen}
         busy={scheduleBusy}
         error={scheduleError}
-        onClose={() => setScheduleOpen(false)}
+        subject={scheduleFile.attachment?.label}
+        progress={scheduleFile.progress}
+        onClose={closeSchedule}
         onPick={at => {
           confirmSchedule(at).catch(() => undefined);
         }}

@@ -24,11 +24,16 @@ export const useVoiceRecorder = (onFile: (file: File) => Promise<void>, onError:
     reset()
   }
 
-  const finish = async () => {
+  /** Hentikan rekaman dan kembalikan filenya tanpa mengirim (mis. untuk dijadwalkan). */
+  const stop = async (): Promise<File | null> => {
     const current = recorder
-    if (!current) return
+    if (!current) return null
     reset()
-    const file = await current.stop()
+    return current.stop()
+  }
+
+  const finish = async () => {
+    const file = await stop()
     if (file) await onFile(file)
   }
 
@@ -44,5 +49,5 @@ export const useVoiceRecorder = (onFile: (file: File) => Promise<void>, onError:
   }
 
   onBeforeUnmount(cancel)
-  return { recording, seconds, start, cancel, finish }
+  return { recording, seconds, start, cancel, finish, stop }
 }

@@ -16,6 +16,7 @@ import { MenuItem, menuStyles, PopupMenu } from './PopupMenu';
 
 interface Props {
   onSignedOut: () => void;
+  onOpenDevices: () => void;
 }
 
 const initialsOf = (name: string) =>
@@ -24,7 +25,7 @@ const initialsOf = (name: string) =>
 // warna tetap per username agar avatar mudah dikenali
 const hueOf = (username: string) => [...username].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 360;
 
-export const AccountMenu = ({ onSignedOut }: Props) => {
+export const AccountMenu = ({ onSignedOut, onOpenDevices }: Props) => {
   const [open, setOpen] = useState(false);
   const [notify, setNotify] = useState(isNotifyEnabled());
   const [notifyHint, setNotifyHint] = useState('');
@@ -150,6 +151,13 @@ export const AccountMenu = ({ onSignedOut }: Props) => {
         </View>
         <MenuItem label="Edit profil" onPress={() => openWeb('/akun/profil')} />
         <MenuItem label="Ganti password" onPress={() => openWeb('/akun/password')} />
+        <MenuItem
+          label="Perangkat saya"
+          onPress={() => {
+            setOpen(false);
+            onOpenDevices();
+          }}
+        />
         {notifySupported ? (
           <View style={[menuStyles.item, styles.toggle]}>
             <Text style={{ color: colors.text }}>Notifikasi</Text>

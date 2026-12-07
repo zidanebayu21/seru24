@@ -86,6 +86,7 @@ const logout = async () => {
         <span class="muted">@{{ account.me?.username }}</span>
       </div>
       <NuxtLink to="/akun/profil" role="menuitem" @click="close">Profil &amp; penyimpanan</NuxtLink>
+      <NuxtLink to="/akun/perangkat" role="menuitem" @click="close">Perangkat saya</NuxtLink>
       <NuxtLink to="/akun/password" role="menuitem" @click="close">Ganti password</NuxtLink>
       <button
         v-if="notifyState.supported"

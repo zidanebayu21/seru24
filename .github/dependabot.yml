@@ -1,0 +1,29 @@
+# Pemindaian dependensi (SCA) otomatis: Dependabot membuka pull request bila ada versi baru yang menutup CVE.
+# Rujukan: OWASP ASVS 4.0.3 V14.2.1 (komponen pihak ketiga mutakhir), OWASP Top 10 A06:2021, NIST SP 800-218 PW.4.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /mobile
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: gradle
+    directory: /mobile/android
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

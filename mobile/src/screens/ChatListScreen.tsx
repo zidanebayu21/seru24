@@ -40,12 +40,13 @@ interface Props {
   onOpenGroup: (groupId: string) => void;
   onNewGroup: () => void;
   onSignedOut: () => void;
+  onOpenDevices: () => void;
 }
 
 const NAME_UNAVAILABLE = 'Grup (kunci tidak tersedia)';
 const groupListKey = () => `groups.list.${account.me?.id ?? ''}`;
 
-export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, onSignedOut }: Props) => {
+export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, onSignedOut, onOpenDevices }: Props) => {
   const [groupItems, setGroupItems] = useState<Array<{ group: GroupSummary; name: string; preview: string }>>([]);
   const groupItemsRef = useRef(groupItems);
   groupItemsRef.current = groupItems;
@@ -311,7 +312,7 @@ export const ChatListScreen = ({ onOpen, onOpenNearby, onOpenGroup, onNewGroup, 
             trackColor={{ true: colors.accent, false: colors.border }}
             accessibilityLabel="Standby: tetap tersambung di latar belakang agar pesan masuk terlihat tanpa membuka chat"
           />
-          <AccountMenu onSignedOut={onSignedOut} />
+          <AccountMenu onSignedOut={onSignedOut} onOpenDevices={onOpenDevices} />
         </View>
       </View>
 

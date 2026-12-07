@@ -49,6 +49,35 @@ pengguna wajar (termasuk yang berbagi IP seluler/CGNAT) tidak tersentuh; hanya p
 - `log-sanitizer.ts`: token, JWT, Bearer, dan rahasia base64 disamarkan penuh; email (`b***@gmail.com`) dan nomor HP
   (`0812****90`) disamarkan sebagian (UU 27/2022 PDP, ASVS V7.1.1, CWE-532).
 
+## Email darurat
+
+`server/utils/security-alert.ts` menghitung kejadian keamanan di memori (sebelum penyaringan log) dan mengirim email
+lewat SMTP yang sama dengan laporan harian hanya bila melonjak dalam 5 menit:
+
+| Kejadian | Ambang |
+|---|---|
+| `login_throttled` (satu akun 100x gagal login) | 1 |
+| `security_input_detected` | 50 |
+| `security_input_blocked`, `rate_limit_exceeded` | 300 |
+
+Satu jenis peringatan paling banyak sekali per jam untuk semua instance (`seru24_security_alert_claim`). Isi email:
+jenis, jumlah, dan 5 IP terbanyak, tanpa isi permintaan. Rujukan: NIST SP 800-61r2 §3.2, ASVS V7.2.2.
+
+## Perangkat dan sesi
+
+Halaman "Perangkat saya" (`/akun/perangkat`, menu akun Android) menampilkan perangkat yang login dan bisa mencabut satu
+perangkat atau semua perangkat lain. Perangkat yang dicabut ditolak semua RPC (`seru24.device_ok`) dan hanya bisa dipakai
+lagi setelah login dengan password; "keluar dari semua perangkat lain" juga mencabut refresh token sesi lain lewat
+`/api/auth/logout-others` (Supabase Auth `signOut(..., 'others')`). Rujukan: ASVS V3.3.4, V3.3.1.
+
+## Dependensi (SCA / CVE)
+
+- `npm audit` web dan mobile: 0 kerentanan. Paket transitif yang rentan dipaksa ke versi aman lewat `overrides` di
+  `web/package.json` (cakupan per paket induk, bukan global).
+- `.github/dependabot.yml`: pembaruan mingguan npm (web, mobile), bulanan Gradle dan GitHub Actions.
+- `.github/workflows/security-audit.yml`: `npm audit --audit-level=high` tiap Senin, saat lockfile berubah, dan manual.
+  Rujukan: OWASP Top 10 A06:2021, ASVS V14.2.1, NIST SP 800-218 (SSDF) PW.4.
+
 ## Menambah endpoint baru
 
 1. Buat file di `web/server/api/`.

@@ -2,6 +2,7 @@ import type { H3Error, H3Event } from 'h3'
 import { clientIp } from './client-ip'
 import { sanitizeLogText, sanitizeLogValue } from './log-sanitizer'
 import { createRateLimiter } from './rate-limiter-core'
+import { noteSecurityEvent } from './security-alert'
 
 const MESSAGE_MAX = 500
 const DETAIL_MAX = 300
@@ -84,6 +85,8 @@ export const logSecurityEvent = async (
   status: number | null,
   context: Record<string, unknown>,
 ) => {
+  // penghitung email darurat melihat SEMUA kejadian, sebelum penyaringan sekali-per-menit di bawah
+  await noteSecurityEvent(event, code)
   if (!securityLogSample(`${code}:${clientIp(event) ?? 'unknown'}`).allowed) return
   await writeLog(event, {
     level: 'warning',
