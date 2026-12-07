@@ -35,6 +35,9 @@
     fcmProjectId: '',
     fcmClientEmail: '',
     fcmPrivateKey: '',
+    // jumlah proxy tepercaya di depan server untuk membaca IP klien dari x-forwarded-for (server/utils/client-ip.ts);
+    // -1 = otomatis (1 di Vercel, 0 di tempat lain); env NUXT_TRUSTED_PROXY_HOPS. OWASP ASVS V7.1.4, CWE-348
+    trustedProxyHops: -1,
     // Cron non-Vercel & SMTP untuk laporan statistik harian; isi via CRON_SECRET / NUXT_SMTP_* / SMTP_*.
     cronSecret: '',
     // tanggal mulai siklus tagihan Supabase tiap bulan (dashboard Supabase > Usage); dipakai email cron untuk
@@ -67,8 +70,9 @@
   routeRules: {
     // Semua halaman dirender di browser: kunci privat dan sesi tidak pernah ada di server.
     '/**': { ssr: false },
-    // Batas laju (login 1000/menit per pengguna+IP, belum login 50/menit per IP, /api/auth/* tanpa login 10/menit)
-    // ada di server/utils/rate-limit.ts.
+    // Batas laju (login 1000/menit per pengguna+IP, belum login 120/menit per IP, /api/auth/* tanpa login 30/menit
+    // per IP + 20/menit per akun) ada di server/utils/rate-limit.ts; penjaga header/query/body/metode untuk /api/*
+    // di server/middleware/api-guard.ts.
     // Dokumen dikirim per potongan 3 MiB (FILE_CHUNK_BYTES): body boleh sedikit di atas batas bawaan 2 MB.
     // (OWASP ASVS V12.1.1, V11.1.4)
     '/api/files/**': {

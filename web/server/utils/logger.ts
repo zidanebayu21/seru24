@@ -1,27 +1,34 @@
 import type { H3Error, H3Event } from 'h3'
+import { clientIp } from './client-ip'
+import { sanitizeLogText, sanitizeLogValue } from './log-sanitizer'
+import { createRateLimiter } from './rate-limiter-core'
 
 const MESSAGE_MAX = 500
 const DETAIL_MAX = 300
 const STACK_MAX = 1500
 
-type LogChannel = 'auth' | 'server'
+type LogChannel = 'auth' | 'server' | 'security'
 
 interface LogEntry {
   level: 'info' | 'warning' | 'error'
   channel: LogChannel
   event: string
   message: string
-  status: number
+  /** null = kejadian tanpa jawaban penolakan (mis. pola serangan yang hanya dicatat). */
+  status: number | null
   context: Record<string, unknown>
   userId?: string
 }
 
 /**
  * Tulis ke console (Vercel logs) dan seru24.system_logs lewat RPC khusus service_role.
- * Tanpa password, token, atau isi body permintaan (OWASP ASVS V7.1.1).
+ * Tanpa password, token, atau isi body permintaan; sisa data sensitif disamarkan log-sanitizer (OWASP ASVS V7.1.1).
+ * trace_id menyambungkan baris ini dengan baris INBOUND/OUTBOUND dari plugin api-audit (ASVS V7.1.3).
  */
 const writeLog = async (event: H3Event, entry: LogEntry) => {
-  const line = `[seru24] ${entry.level} ${entry.channel}.${entry.event} ${entry.message} ${JSON.stringify(entry.context)}`
+  const message = sanitizeLogText(entry.message).slice(0, MESSAGE_MAX)
+  const context = sanitizeLogValue({ trace_id: event.context.traceId ?? null, ...entry.context }) as Record<string, unknown>
+  const line = `[seru24] ${entry.level} ${entry.channel}.${entry.event} ${message} ${JSON.stringify(context)}`
   if (entry.level === 'error') console.error(line)
   else console.warn(line)
 
@@ -32,13 +39,13 @@ const writeLog = async (event: H3Event, entry: LogEntry) => {
     .rpc('seru24_server_log', {
       p_level: entry.level,
       p_event: entry.event,
-      p_message: entry.message.slice(0, MESSAGE_MAX),
-      p_context: entry.context,
+      p_message: message,
+      p_context: context,
       p_status: entry.status,
-      p_ip: getRequestIP(event, { xForwardedFor: true }) ?? null,
+      p_ip: clientIp(event) ?? null,
       p_user_agent: getRequestHeader(event, 'user-agent') ?? null,
       p_channel: entry.channel,
-      p_user: entry.userId ?? null,
+      p_user: entry.userId ?? (event.context.auditUserId as string | undefined) ?? null,
     })
     .then((res) => res, (e: unknown) => ({ error: e as Error }))
   if (error) console.error(`[seru24] gagal menulis system_logs: ${error.message}`)
@@ -62,6 +69,31 @@ export const logAuthEvent = (
 /** Keputusan autentikasi yang berhasil, mis. login_success. */
 export const logAuthSuccess = (event: H3Event, code: string, userId: string, message: string) =>
   logAuthEvent(event, 'info', code, message, 200, userId)
+
+// Kejadian keamanan (permintaan diblokir, batas laju, pola serangan) ditulis ke database paling banyak sekali per menit
+// per jenis + IP: banjir permintaan tidak boleh berubah menjadi banjir tulisan ke database tier gratis (CWE-400).
+const securityLogSample = createRateLimiter(1, 60_000)
+
+/**
+ * Kejadian keamanan: security_input_blocked, security_input_detected, rate_limit_exceeded.
+ * context hanya berisi nama field/parameter dan jenis pelanggaran, tidak pernah nilainya (OWASP ASVS V7.1.1).
+ */
+export const logSecurityEvent = async (
+  event: H3Event,
+  code: string,
+  status: number | null,
+  context: Record<string, unknown>,
+) => {
+  if (!securityLogSample(`${code}:${clientIp(event) ?? 'unknown'}`).allowed) return
+  await writeLog(event, {
+    level: 'warning',
+    channel: 'security',
+    event: code,
+    message: `${routeOf(event)}: ${code}`,
+    status,
+    context,
+  })
+}
 
 export interface LoggedHandlerOptions {
   /** event_code untuk permintaan yang ditolak (4xx); false = tidak dicatat. */

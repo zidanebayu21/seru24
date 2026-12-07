@@ -5,6 +5,9 @@
  */
 import type { H3Event } from 'h3'
 import { driveLinks, parseAppRelease, type AppRelease, type AppVariant } from '#shared/app-release'
+import { UPLOAD_TIMEOUT_MS, fetchWithTimeout, timedFetch } from './fetch-timeout'
+
+const fetchTransfer = timedFetch(UPLOAD_TIMEOUT_MS)
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const API = 'https://www.googleapis.com/drive/v3'
@@ -48,7 +51,7 @@ const failure = async (res: Response, action: string) =>
 
 const accessToken = async (config: DriveConfig): Promise<string> => {
   if (cachedToken && Date.now() < cachedToken.expiresAt) return cachedToken.value
-  const res = await fetch(TOKEN_URL, {
+  const res = await fetchWithTimeout(TOKEN_URL, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -65,7 +68,7 @@ const accessToken = async (config: DriveConfig): Promise<string> => {
 }
 
 const driveFetch = async (config: DriveConfig, url: string, init: RequestInit = {}) =>
-  fetch(url, { ...init, headers: { ...init.headers, authorization: `Bearer ${await accessToken(config)}` } })
+  fetchTransfer(url, { ...init, headers: { ...init.headers, authorization: `Bearer ${await accessToken(config)}` } })
 
 const findOrCreateFolder = async (config: DriveConfig, name: string, parent: string): Promise<string> => {
   const cacheKey = `${parent}/${name}`
@@ -121,7 +124,7 @@ export const uploadChunk = async (
   total: number,
 ): Promise<ChunkResult> => {
   const end = start + data.length - 1
-  const res = await fetch(session, {
+  const res = await fetchTransfer(session, {
     method: 'PUT',
     headers: { 'content-range': `bytes ${start}-${end}/${total}` },
     body: data as Uint8Array<ArrayBuffer>,

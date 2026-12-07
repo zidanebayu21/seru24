@@ -17,6 +17,10 @@ export const fileRpc = async <T>(event: H3Event, fn: string, args: Record<string
   return data as T
 }
 
+/** RPC belum ada di database (migrasinya belum dijalankan); dipakai untuk masa peralihan yang tidak mematikan fitur. */
+export const isMissingRpc = (error: unknown) =>
+  error instanceof Error && /PGRST202|Could not find the function/.test(error.message)
+
 /** id lampiran dari parameter rute; 400 bila bukan UUID (OWASP ASVS V5.1.3). */
 export const attachmentIdParam = (event: H3Event): string => {
   const id = getRouterParam(event, 'id')

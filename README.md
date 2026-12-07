@@ -8,7 +8,7 @@ Aplikasi secure chat (pesan terenkripsi end-to-end), web + Android.
 - `web/shared/` — kode bersama web dan mobile: kripto, enkripsi transport, sesi, akun, E2EE, realtime, dokumen
 - `mobile/` — React Native 0.88 tanpa Expo (Android 10+), memakai `web/shared` lewat Metro
 - `supabase/` — migrasi SQL (`migrations/`) dan skrip bantu (`scripts/`)
-- `doc/` — rancangan database, keamanan password/transport, diagram alur (draw.io)
+- `doc/` — rancangan database, keamanan password/transport, keamanan API (`keamanan-api.md`), diagram alur (draw.io)
 - `release_apk.ps1` — build APK rilis lalu unggah ke Google Drive (link tetap) + info versi untuk pembaruan di aplikasi
 
 ## Deploy di tempat lain
@@ -99,6 +99,7 @@ Rancangan lengkap: [doc/group.md](doc/group.md).
   3. `20261130140000_seru24_group_files.sql`: sudah dijalankan. `seru24_file_begin` mengenal grup (keanggotaan, bukan lawan bicara) dan `seru24_send_group_message` menerima `p_kind` ('text' | 'file') + `p_attachment_id` (fungsi lama di-drop lalu dibuat ulang, hak akses diberikan lagi). Endpoint Nitro `/api/files/*` tidak berubah.
   4. `20261130150000_seru24_signup_ip_limit.sql`: sudah dijalankan. Batas pendaftaran **3 akun per 24 jam per IP** (jendela bergulir). Tabel `seru24.signup_ip_log` menyimpan HMAC IP (bukan IP mentah; IPv6 per /64), dihapus setelah 7 hari; fungsi `seru24_signup_ip_reserve/release` hanya untuk `service_role` dan dipanggil `/api/auth/register` (slot dilepas bila pendaftaran ditolak). Sebelum migrasi dijalankan, server melewati pembatas dengan peringatan di log (hanya bila fungsinya belum ada); setelah itu berlaku penuh. Bukan bagian grup, tapi memakai urutan migrasi yang sama.
   5. `20261130160000_seru24_group_scheduled.sql`: **belum dijalankan.** Pesan terjadwal untuk grup memakai tabel `scheduled_messages` yang sama (kolom baru `key_epoch`, `recipient_key_version` boleh kosong), RPC baru `seru24_schedule_group_message` dan `seru24_list_group_scheduled`, dan `seru24.dispatch_scheduled_messages` ditulis ulang dengan cabang grup (chat 1-ke-1 tidak berubah; pg_cron dari migrasi lama tetap dipakai). Pesan dienkripsi dengan group key epoch saat dijadwalkan; bila epoch berganti sebelum waktu kirim, jadwal ditandai gagal (`stale_epoch`) dan pengirim menjadwalkan ulang. Tanpa migrasi ini tombol ⏰ di grup menjawab "Gagal menjadwalkan pesan"; fitur lain tidak terpengaruh.
+  6. `20261207100000_seru24_login_throttle_audit.sql`: **belum dijalankan.** Penundaan login per akun yang berlaku global (100 kegagalan / 15 menit, tabel `seru24.login_failures` berisi HMAC email, bukan email) dan jejak audit nilai lama -> baru (`seru24.audit_log`, trigger di profil, kunci publik, perangkat, keanggotaan grup, admin; retensi 180 hari lewat pg_cron). Sebelum dijalankan, server melewati penundaan login tanpa error dan audit belum tercatat. Bukan bagian grup. Lihat [doc/keamanan-api.md](doc/keamanan-api.md); pemeriksaan hanya-baca: `supabase/scripts/audit_security.sql`.
 - **Kode (hanya web Nuxt dan mobile React Native; jangan sentuh `mobile-rust/`):**
   - `web/shared/group-crypto.ts`: envelope (X25519 + HKDF + AES-256-GCM), `key_check` (HMAC-SHA256), kunci pesan dan nama per epoch.
   - `web/shared/group-core.ts`: orkestrasi grup (buat, buka envelope + cek `key_check`, undang, keluarkan + rotasi, link undangan, ganti nama).

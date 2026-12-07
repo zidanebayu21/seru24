@@ -49,7 +49,11 @@ const splitBody = (blob: Uint8Array) => {
   return { nonce: blob.subarray(0, NONCE_BYTES), sealed: blob.subarray(NONCE_BYTES) }
 }
 
-const decodeJson = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
+const decodeJson = (bytes: Uint8Array, inspect?: (json: string) => void) => {
+  const json = new TextDecoder().decode(bytes)
+  inspect?.(json)
+  return JSON.parse(json) as Record<string, unknown>
+}
 
 /** Sisi browser: bungkus payload untuk server. */
 export const sealRequest = (serverPublicKey: Uint8Array, keyId: string, payload: unknown): SealedRequest => {
@@ -78,8 +82,16 @@ export const openResponse = <T>(raw: string, keyRes: Uint8Array, requestId: stri
   return inner.payload as T
 }
 
-/** Sisi server: buka permintaan. Kunci salah, data diubah, atau format rusak = exception. */
-export const openRequest = (compact: string, serverSecretKey: Uint8Array, expectedKeyId: string): OpenedRequest => {
+/**
+ * Sisi server: buka permintaan. Kunci salah, data diubah, atau format rusak = exception.
+ * inspect menerima teks JSON terdekripsi sebelum di-parse (pemeriksaan kunci ganda / kedalaman di server).
+ */
+export const openRequest = (
+  compact: string,
+  serverSecretKey: Uint8Array,
+  expectedKeyId: string,
+  inspect?: (json: string) => void,
+): OpenedRequest => {
   const segments = compact.trim().split('.')
   if (segments.length !== 3) throw new Error('malformed compact envelope')
   const [keyId, clientPublicKey, body] = segments as [string, string, string]
@@ -87,7 +99,7 @@ export const openRequest = (compact: string, serverSecretKey: Uint8Array, expect
 
   const { nonce, sealed } = splitBody(fromBase64Url(body))
   const { keyReq, keyRes } = deriveKeys(x25519.getSharedSecret(serverSecretKey, fromBase64Url(clientPublicKey)), nonce)
-  const inner = decodeJson(gcm(keyReq, nonce, utf8ToBytes(keyId)).decrypt(sealed))
+  const inner = decodeJson(gcm(keyReq, nonce, utf8ToBytes(keyId)).decrypt(sealed), inspect)
   keyReq.fill(0)
 
   if (typeof inner.request_id !== 'string' || typeof inner.timestamp !== 'number' || !('payload' in inner)) {

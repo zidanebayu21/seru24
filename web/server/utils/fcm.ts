@@ -1,4 +1,5 @@
 import { createSign } from 'node:crypto'
+import { fetchWithTimeout } from './fetch-timeout'
 
 export interface FcmConfig {
   projectId: string
@@ -67,7 +68,7 @@ export const createServiceAccountJwt = (config: FcmConfig, nowSec = Math.floor(D
   return `${unsigned}.${base64Url(signer.sign(config.privateKey))}`
 }
 
-const getAccessToken = async (config: FcmConfig, fetcher: typeof fetch = fetch): Promise<string> => {
+const getAccessToken = async (config: FcmConfig, fetcher: typeof fetch = fetchWithTimeout): Promise<string> => {
   const cacheKey = `${config.projectId}:${config.clientEmail}`
   if (cachedToken && cachedToken.key === cacheKey && Date.now() < cachedToken.expiresAtMs - TOKEN_REFRESH_MARGIN_MS) {
     return cachedToken.accessToken
@@ -132,7 +133,7 @@ export const sendFcmMessage = async (
   config: FcmConfig,
   deviceToken: string,
   conversationId: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = fetchWithTimeout,
 ): Promise<FcmSendResult> => {
   const accessToken = await getAccessToken(config, fetcher)
   const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(config.projectId)}/messages:send`

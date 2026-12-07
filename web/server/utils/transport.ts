@@ -2,10 +2,12 @@ import { x25519 } from '@noble/curves/ed25519.js'
 import type { H3Event } from 'h3'
 import { fromBase64 } from '#shared/crypto'
 import { openRequest, sealResponse, transportKeyId } from '#shared/transport'
+import { ENVELOPE_MAX_BYTES } from './api-routes'
+import { guardPayload } from './request-guard'
 
 // Enkripsi payload browser <-> server (doc/keamanan-password-transport.md), pola gaspro DecryptRequestBodyMiddleware.
 
-const MAX_ENVELOPE_LENGTH = 16_384
+const MAX_ENVELOPE_LENGTH = ENVELOPE_MAX_BYTES
 const REPLAY_WINDOW_SECONDS = 60
 const REPLAY_CACHE_MAX = 10_000
 
@@ -56,8 +58,11 @@ export const readSecureBody = async (event: H3Event): Promise<Record<string, unk
 
   const { secretKey, keyId } = transportKeys(event)
   let opened
+  let plaintext = ''
   try {
-    opened = openRequest(raw, secretKey, keyId)
+    opened = openRequest(raw, secretKey, keyId, (json) => {
+      plaintext = json
+    })
   } catch (error) {
     throw rejectEnvelope(error instanceof Error ? error.message : 'decrypt failed')
   }
@@ -66,6 +71,8 @@ export const readSecureBody = async (event: H3Event): Promise<Record<string, unk
 
   const payload = opened.payload
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) throw rejectEnvelope('payload is not an object')
+  // kunci publik transport memang publik: siapa pun bisa membuat envelope sah, jadi isinya tetap divalidasi
+  await guardPayload(event, plaintext, payload as Record<string, unknown>)
   return payload as Record<string, unknown>
 }
 

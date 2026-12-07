@@ -4,6 +4,8 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { utf8ToBytes } from '@noble/hashes/utils.js'
 import type { H3Event } from 'h3'
 import { AUTH_SALT_BYTES, SCRYPT_PARAMS, fromBase64Url, toBase64 } from '#shared/crypto'
+import { clientIp } from './client-ip'
+import { fetchWithTimeout } from './fetch-timeout'
 
 // Refresh token hanya di cookie httpOnly; access token dikirim di body dan disimpan di memori halaman.
 // OWASP ASVS V3.4.1-V3.4.3 (Secure, HttpOnly, SameSite) dan prefix __Host- (RFC 6265bis).
@@ -33,11 +35,11 @@ export const authClient = (event: H3Event) => {
   if (!supabaseUrl || !supabaseAnonKey) {
     throw new Error('Konfigurasi belum lengkap: NUXT_PUBLIC_SUPABASE_URL / NUXT_PUBLIC_SUPABASE_ANON_KEY kosong')
   }
-  const forwardedFor = getRequestIP(event, { xForwardedFor: true })
+  const forwardedFor = clientIp(event)
   return createClient(supabaseUrl, supabaseAnonKey, {
     // implicit: tautan reset password membawa token di fragment URL (#), dibaca halaman /reset-password
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, flowType: 'implicit' },
-    global: { headers: forwardedFor ? { 'x-forwarded-for': forwardedFor } : {} },
+    global: { headers: forwardedFor ? { 'x-forwarded-for': forwardedFor } : {}, fetch: fetchWithTimeout },
   })
 }
 
@@ -47,6 +49,7 @@ export const serviceClient = (event: H3Event) => {
   if (!config.public.supabaseUrl || !config.supabaseServiceRoleKey) return null
   return createClient(config.public.supabaseUrl, config.supabaseServiceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { fetch: fetchWithTimeout },
   })
 }
 
@@ -135,10 +138,15 @@ export const requireServiceClient = (event: H3Event) => {
   return client
 }
 
-/** Tolak permintaan lintas situs ke endpoint yang memakai cookie (CSRF, OWASP ASVS V4.2.2). */
+/**
+ * Tolak permintaan lintas situs ke endpoint yang memakai cookie (CSRF, OWASP ASVS V4.2.2, CWE-352).
+ * Sec-Fetch-Site (W3C Fetch Metadata) menjadi lapisan kedua: hanya dikirim browser, jadi aplikasi Android yang
+ * mengisi Origin sendiri tetap lolos.
+ */
 export const assertSameOrigin = (event: H3Event) => {
   const origin = getRequestHeader(event, 'origin')
-  if (!origin || origin !== getRequestURL(event).origin) {
+  const fetchSite = getRequestHeader(event, 'sec-fetch-site')
+  if (!origin || origin !== getRequestURL(event).origin || (fetchSite && fetchSite !== 'same-origin')) {
     throw createError({ statusCode: 403, statusMessage: 'Forbidden' })
   }
 }

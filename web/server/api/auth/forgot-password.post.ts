@@ -4,6 +4,7 @@
  */
 export default defineSecureHandler(async (event, payload) => {
   const identifier = parseIdentifier(payload.identifier)
+  await enforceIdentifierLimit(event, identifier)
   const account = await findLoginAccount(event, identifier)
   if (account) {
     const { error } = await authClient(event).auth.resetPasswordForEmail(account.email, {
