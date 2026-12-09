@@ -107,6 +107,20 @@ cd ..; .\release_apk.ps1  # build + unggah ke Google Drive (butuh NUXT_GDRIVE_* 
 - Setelah restore: ganti URL/kunci Supabase di `web/.env`, Vercel, dan `mobile/.env` (lalu rilis APK baru);
   semua pengguna login ulang.
 
+## Pemantauan dan beban di tier gratis
+
+Latar belakang: pada 2026-12-09 sekitar 03:14 UTC database Supabase (tier gratis) berhenti merespons sekitar 3 jam. Log Postgres dan metrik sama-sama berhenti tanpa lonjakan CPU/RAM sebelumnya (kemungkinan masalah di sisi infrastruktur, bukan beban aplikasi). Selama itu halaman web tetap 200, tetapi login dan reset password gagal ("Terjadi kesalahan server", "Query read timeout"). **Restart project** (Dashboard > Project Settings > General) memulihkannya, tanpa mengubah data atau sandi.
+
+- **`GET /api/health`** (publik, tanpa login): `200 {"ok":true}` bila database menjawab, `503 {"ok":false}` bila tidak menjawab dalam 5 detik. Hasilnya di-cache 30 detik supaya monitor tidak menambah beban database. Kegagalan tidak ditulis ke `system_logs`. Kode: `web/server/api/health.get.ts`, `web/server/utils/health.ts`. Monitor ke halaman biasa **tidak** melihat gangguan database; pakai endpoint ini.
+- **Alert uptime (dikerjakan sendiri, di luar repo):** buat monitor HTTP(s) di UptimeRobot (gratis) ke `https://seru24.vercel.app/api/health`, interval 5 menit, notifikasi email. Kalau alert datang, restart project di Supabase.
+- **Cron pengirim pesan terjadwal** (`seru24_dispatch_scheduled`): tiap **2 menit** (sebelumnya tiap menit) agar koneksi baru pg_cron berkurang separuh. Akibatnya pesan terjadwal bisa terkirim terlambat sampai sekitar 2 menit. Job harian `seru24_prune_cron_history` (00:50 UTC) menghapus riwayat `cron.job_run_details` lebih dari 2 hari. Migrasi `20261209100000_seru24_dispatch_cron_ringan.sql`: **sudah dijalankan** (2026-12-09); dry run baca-saja: `supabase/scripts/dry_run_dispatch_cron_ringan.sql`. Migrasi memakai kutip biasa, bukan `$job$...$job$`, karena sebagian klien SQL (mis. HeidiSQL) memotong di setiap `;`. Untuk kembali ke tiap menit, ganti `'*/2 * * * *'` menjadi `'* * * * *'` lalu jalankan ulang bagian itu.
+- **Log server:** baris `[seru24] ...` selalu ditulis ke console (Vercel Logs) lebih dulu; penulisan ke `system_logs` dibatasi 3 detik (`LOG_WRITE_TIMEOUT_MS` di `web/server/utils/logger.ts`) sehingga database yang hang tidak menahan respons ke pengguna. Kode log yang tampil di layar error bisa dicari di Vercel Logs walau `system_logs` tidak terisi.
+- **Pesan error aplikasi:** jawaban 5xx tanpa pesan khusus (500 umum, 502/503/504 dari gateway) tampil sebagai "Server sedang gangguan, coba lagi sebentar." beserta kode log bila ada; pesan khusus dari server tetap tampil apa adanya (`errorMessage` di `web/shared/secure-fetch-core.ts`).
+
+## Gulir layar chat dan grup (Android)
+
+Daftar chat 1-ke-1 terbalik (`inverted`), jadi offset 0 selalu pesan terbaru. Daftar grup tidak terbalik: `GroupScreen` menggulir ke bawah memakai tinggi isi asli dari tata letak (`onContentSizeChange` dan `onLayout`), selama pembaca berada di bawah (`stickRef`), supaya gambar yang baru selesai dimuat tidak membuat pesan terakhir tertinggal. Saat keyboard muncul, `src/lib/useKeyboardStick.ts` menggulir ulang ke pesan terakhir bila pembaca sedang di bawah (dipakai `ChatScreen` dan `GroupScreen`; test: `mobile/__tests__/useKeyboardStick.test.ts`).
+
 ## Grup chat (status)
 
 Rancangan lengkap: [doc/group.md](doc/group.md).
