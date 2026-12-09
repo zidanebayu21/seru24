@@ -427,3 +427,101 @@ describe('status baca grup', () => {
     expect(rpc).toHaveBeenCalledWith('seru24_group_read_seqs', { p_conversation_id: CONV })
   })
 })
+
+describe('antrean kirim saat offline (grup)', () => {
+  type Sent = Parameters<Parameters<NonNullable<GroupChatDeps['offline']>['onSent']>[0]>
+  const offlineQueue = (over: { online?: boolean; stored?: any[] } = {}) => {
+    const stored: any[] = over.stored ?? []
+    const state = { online: over.online ?? true, listener: null as null | ((...args: Sent) => void) }
+    const offline = {
+      isOnline: () => state.online,
+      isNetworkError: (e: unknown) => e instanceof TypeError,
+      add: vi.fn(async (item: any) => { stored.push(item) }),
+      pending: async () => stored,
+      onSent: (l: (...args: Sent) => void) => { state.listener = l; return () => { state.listener = null } },
+    }
+    return { offline, stored, state }
+  }
+
+  it('offline: teks diantrekan (ciphertext), gelembung menunggu sinyal tanpa gagal; file tidak diantrekan', async () => {
+    const q = offlineQueue({ online: false })
+    const { chat, rpc } = setup([], { offline: q.offline })
+    await chat.init()
+    await chat.send('halo offline')
+
+    expect(rpc).not.toHaveBeenCalledWith('seru24_send_group_message', expect.anything())
+    expect(q.offline.add).toHaveBeenCalledTimes(1)
+    expect(q.stored[0].params.p_ciphertext).toBe('ct-halo offline')
+    expect(JSON.stringify(q.stored[0])).not.toContain('"halo offline"')
+    const line = chat.snapshot().lines.at(-1)!
+    expect(line).toMatchObject({ pending: true, failed: '' })
+    expect(line.progress).toMatch(/Menunggu sinyal/)
+
+    await chat.sendFile('a.pdf', async () => FILE)
+    expect(q.offline.add).toHaveBeenCalledTimes(1)
+    expect(chat.snapshot().lines.at(-1)!.failed).not.toBe('')
+  })
+
+  it('jaringan putus di tengah kirim (TypeError) juga diantrekan; error lain tetap gagal', async () => {
+    const q = offlineQueue()
+    const { chat, rpc } = setup([], { offline: q.offline })
+    await chat.init()
+    rpc.mockRejectedValueOnce(new TypeError('Network request failed'))
+    await chat.send('satu')
+    expect(q.offline.add).toHaveBeenCalledTimes(1)
+
+    rpc.mockRejectedValueOnce(new Error('boom'))
+    await chat.send('dua')
+    expect(q.offline.add).toHaveBeenCalledTimes(1)
+    expect(chat.snapshot().lines.at(-1)!.failed).toBe('boom')
+  })
+
+  it('antrean terkirim: gelembung final dengan seq dan cache; ditolak server: ditandai gagal', async () => {
+    const q = offlineQueue({ online: false })
+    const { chat, store } = setup([], { offline: q.offline })
+    await chat.init()
+    await chat.send('nanti')
+    q.state.online = true
+    const item = q.stored[0]
+
+    await q.state.listener!(item, { ok: true, id: 'srv-9', seq: 7, created_at: '2026-11-30T12:00:00Z' })
+    const line = chat.snapshot().lines.at(-1)!
+    expect(line).toMatchObject({ pending: false, id: 'srv-9', seq: 7, progress: '' })
+    expect(store.saved.at(-1)).toMatchObject({ client_msg_id: item.params.p_client_msg_id, seq: 7 })
+
+    q.state.online = false
+    await chat.send('ditolak')
+    await q.state.listener!(q.stored[1], { ok: false, code: 'not_member' })
+    expect(chat.snapshot().lines.at(-1)).toMatchObject({ pending: false, failed: 'Anda bukan anggota grup ini.' })
+  })
+
+  it('stale_epoch dari antrean: kunci diperbarui, teks dienkripsi ulang dan dikirim sekali lagi', async () => {
+    const q = offlineQueue({ online: false })
+    const { chat, deps, rpc } = setup([], { offline: q.offline })
+    await chat.init()
+    await chat.send('kunci lama')
+    q.state.online = true
+
+    await q.state.listener!(q.stored[0], { ok: false, code: 'stale_epoch' })
+    expect(deps.refreshEpoch).toHaveBeenCalled()
+    expect(rpc).toHaveBeenCalledWith('seru24_send_group_message', expect.objectContaining({ p_ciphertext: 'ct-kunci lama' }))
+    expect(chat.snapshot().lines.at(-1)).toMatchObject({ pending: false, failed: '' })
+  })
+
+  it('grup dibuka ulang: antrean yang belum terkirim tampil lagi; yang sudah ada di server tidak dobel', async () => {
+    const queued = (id: string, text: string) => ({
+      queuedAt: '2026-11-30T09:00:00Z',
+      params: { p_conversation_id: CONV, p_client_msg_id: id, p_ciphertext: `ct-${text}`, p_nonce: 'n', p_sender_key_version: 1, p_key_epoch: 1 },
+    })
+    const q = offlineQueue({ stored: [queued('cm-q1', 'tertunda'), queued('cm-2', 'sudah di server')] })
+    const { chat } = setup([msg(2)], { offline: q.offline })
+    await chat.init()
+    await vi.waitFor(() => expect(chat.snapshot().lines.some((l) => l.key === 'cm-q1')).toBe(true))
+
+    const lines = chat.snapshot().lines
+    expect(lines.filter((l) => l.key === 'cm-2')).toHaveLength(1)
+    expect(lines.find((l) => l.key === 'cm-q1')).toMatchObject({ text: 'pesan tertunda', pending: true, mine: true })
+    chat.dispose()
+    expect(q.state.listener).toBeNull()
+  })
+})

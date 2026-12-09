@@ -81,6 +81,25 @@ interface GroupSendParams extends Record<string, unknown> {
   p_key_epoch: number
 }
 
+/** Pesan teks grup yang diantrekan saat offline (hanya ciphertext; dikirim ulang dengan client_msg_id yang sama). */
+export interface GroupQueuedItem {
+  params: GroupSendParams & { p_reply_to?: string | null }
+  queuedAt: string
+}
+
+/** Antrean kirim saat offline (mobile). Tanpa ini (web), pesan yang gagal karena jaringan langsung ditandai gagal. */
+export interface GroupOfflineQueue {
+  isOnline: () => boolean
+  isNetworkError: (error: unknown) => boolean
+  add: (item: GroupQueuedItem) => Promise<void>
+  /** Antrean grup ini yang belum terkirim. */
+  pending: () => Promise<GroupQueuedItem[]>
+  /** Dipanggil saat pesan antrean terkirim atau ditolak server; mengembalikan fungsi berhenti. */
+  onSent: (listener: (item: GroupQueuedItem, result: GroupResult & { id?: string; seq?: number; created_at?: string }) => void) => () => void
+}
+
+export const GROUP_QUEUED_NOTE = 'Menunggu sinyal, terkirim otomatis saat online'
+
 export interface GroupChatDeps {
   conversationId: string
   myId: () => string | undefined
@@ -104,6 +123,7 @@ export interface GroupChatDeps {
   deleteRemoteFile?: (id: string) => Promise<void>
   /** Awalan kunci penyimpanan pin; web memakai "seru24:" agar seragam dengan chat 1-ke-1. */
   pinKeyPrefix?: string
+  offline?: GroupOfflineQueue
 }
 
 interface SendResult extends GroupResult {
@@ -245,6 +265,80 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     if (seq > 0) deps.rpc('seru24_mark_read', { p_conversation_id: conversationId, p_seq: seq }).catch(() => undefined)
   }
 
+  const queuedAsMessage = (item: GroupQueuedItem): GroupMessage => ({
+    id: item.params.p_client_msg_id,
+    conversation_id: conversationId,
+    sender_id: deps.myId() ?? null,
+    seq: 0,
+    client_msg_id: item.params.p_client_msg_id,
+    kind: 'text',
+    ciphertext: item.params.p_ciphertext,
+    nonce: item.params.p_nonce,
+    sender_key_version: item.params.p_sender_key_version,
+    key_epoch: item.params.p_key_epoch,
+    reply_to: item.params.p_reply_to ?? null,
+    created_at: item.queuedAt,
+    edited_at: null,
+    deleted_at: null,
+    expires_at: null,
+  })
+
+  let stopQueue: (() => void) | null = null
+
+  /** Antrean offline terkirim (atau ditolak): gelembungnya diperbarui. Ditolak karena kunci berganti: dienkripsi ulang dan dikirim lagi. */
+  const onQueuedSent: Parameters<GroupOfflineQueue['onSent']>[0] = async (item, result) => {
+    if (item.params.p_conversation_id !== conversationId) return
+    const key = item.params.p_client_msg_id
+    let line = lines.find((l) => l.key === key)
+    if (!line) {
+      if (result.ok) return // salinan dari server tiba lewat realtime / sinkron
+      line = { ...(await toLine(queuedAsMessage(item))), pending: true }
+      lines.push(line)
+    }
+    if (result.ok) {
+      await markSent(line, item.params, 'text', result)
+    } else if ((result.code === 'stale_epoch' || result.code === 'stale_key') && line.text) {
+      try {
+        await deps.refreshEpoch()
+        await deliver(line, line.text, true)
+      } catch (error) {
+        line.pending = false
+        line.progress = ''
+        line.failed = error instanceof Error && error.message ? error.message : 'Pesan gagal dikirim'
+      }
+    } else {
+      line.pending = false
+      line.progress = ''
+      line.failed = GROUP_SEND_ERRORS[result.code ?? ''] ?? 'Pesan gagal dikirim'
+    }
+    lines = [...lines].sort(compareBubbles)
+    emit()
+  }
+
+  /** Pesan antrean offline yang belum terkirim tampil lagi sebagai gelembung "menunggu sinyal" (mis. grup dibuka ulang). */
+  const restoreQueued = async () => {
+    if (!deps.offline) return
+    stopQueue ??= deps.offline.onSent(onQueuedSent)
+    const items = await deps.offline.pending().catch(() => [] as GroupQueuedItem[])
+    let added = false
+    for (const item of items) {
+      const key = item.params.p_client_msg_id
+      if (all.some((m) => m.client_msg_id === key) || lines.some((l) => l.key === key)) continue
+      lines.push({ ...(await toLine(queuedAsMessage(item))), pending: true, progress: GROUP_QUEUED_NOTE })
+      added = true
+    }
+    if (added) {
+      lines.sort(compareBubbles)
+      emit()
+    }
+  }
+
+  /** Lepas langganan antrean offline saat layar ditutup. */
+  const dispose = () => {
+    stopQueue?.()
+    stopQueue = null
+  }
+
   /** Muat cache lokal lebih dulu (tampil seketika), lalu halaman terbaru dari server. */
   const init = async () => {
     const firstPage = fetchPage().then((rows) => ({ rows }), (cause: unknown) => ({ cause }))
@@ -283,6 +377,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
       await rebuildPins()
       ready = true
       emit()
+      void restoreQueued().catch(() => undefined)
       void refreshScheduled()
     }
   }
@@ -436,6 +531,36 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     progress: '',
   })
 
+  /** Pesan diterima server (langsung, atau dari antrean offline): gelembung final dan salinan terenkripsi ke cache. */
+  const markSent = async (line: GroupLine, params: GroupQueuedItem['params'], kind: 'text' | 'file', result: SendResult) => {
+    line.id = result.id ?? null
+    line.seq = result.seq ?? line.seq
+    line.createdAt = result.offline_sent_at ?? result.created_at ?? line.createdAt
+    line.revised = Boolean(result.offline_sent_at)
+    line.pending = false
+    line.progress = ''
+    const cached: GroupMessage = {
+      id: result.id ?? params.p_client_msg_id,
+      conversation_id: conversationId,
+      sender_id: deps.myId() ?? null,
+      seq: line.seq,
+      client_msg_id: params.p_client_msg_id,
+      kind,
+      ciphertext: params.p_ciphertext,
+      nonce: params.p_nonce,
+      sender_key_version: params.p_sender_key_version,
+      key_epoch: params.p_key_epoch,
+      reply_to: line.replyTo,
+      created_at: line.createdAt,
+      edited_at: null,
+      deleted_at: null,
+      expires_at: null,
+    }
+    all = mergeCachedMessages(all, [cached], deletedIds, clearedUpToSeq)
+    await persist([cached])
+    if (result.id && result.code !== 'duplicate') deps.notifySent?.(conversationId, result.id)
+  }
+
   /** content: teks, atau file yang sudah diunggah. */
   const deliver = async (line: GroupLine, content: string | FileMessageBody, retry: boolean): Promise<void> => {
     const sealed = typeof content === 'string'
@@ -443,32 +568,22 @@ export const createGroupChat = (deps: GroupChatDeps) => {
       : await deps.groups.encryptFile(conversationId, deps.epoch(), content)
     const params = { ...sealed, p_reply_to: line.replyTo }
     line.key = params.p_client_msg_id
-    const result = await deps.rpc<SendResult>('seru24_send_group_message', params)
-    if (result.ok) {
-      line.id = result.id ?? null
-      line.seq = result.seq ?? line.seq
-      line.createdAt = result.created_at ?? line.createdAt
-      line.pending = false
-      const cached: GroupMessage = {
-        id: result.id ?? params.p_client_msg_id,
-        conversation_id: conversationId,
-        sender_id: deps.myId() ?? null,
-        seq: line.seq,
-        client_msg_id: params.p_client_msg_id,
-        kind: typeof content === 'string' ? 'text' : 'file',
-        ciphertext: params.p_ciphertext,
-        nonce: params.p_nonce,
-        sender_key_version: params.p_sender_key_version,
-        key_epoch: params.p_key_epoch,
-        reply_to: line.replyTo,
-        created_at: line.createdAt,
-        edited_at: null,
-        deleted_at: null,
-        expires_at: null,
+    let result: SendResult
+    try {
+      if (deps.offline && !deps.offline.isOnline()) throw new TypeError('offline')
+      result = await deps.rpc<SendResult>('seru24_send_group_message', params)
+    } catch (error) {
+      // sinyal hilang: teks (sudah terenkripsi) masuk antrean dan dikirim otomatis saat online; file tidak diantrekan
+      // karena unggahannya sendiri butuh jaringan
+      if (typeof content === 'string' && deps.offline && (deps.offline.isNetworkError(error) || !deps.offline.isOnline())) {
+        await deps.offline.add({ params, queuedAt: new Date().toISOString() })
+        line.progress = GROUP_QUEUED_NOTE
+        return
       }
-      all = mergeCachedMessages(all, [cached], deletedIds, clearedUpToSeq)
-      await persist([cached])
-      if (result.id && result.code !== 'duplicate') deps.notifySent?.(conversationId, result.id)
+      throw error
+    }
+    if (result.ok) {
+      await markSent(line, params, typeof content === 'string' ? 'text' : 'file', result)
       return
     }
     if ((result.code === 'stale_epoch' || result.code === 'stale_key') && !retry) {
@@ -586,6 +701,7 @@ export const createGroupChat = (deps: GroupChatDeps) => {
     subscribe,
     snapshot,
     init,
+    dispose,
     loadOlder,
     onRealtime,
     refreshReads,

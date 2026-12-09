@@ -1,8 +1,10 @@
 import { createGroupChat } from '../../../web/shared/group-chat-core';
 import type { GroupMessage } from '../../../web/shared/group-core';
 import { clearLocalConversation, loadLocalConversationState, saveLocalMessages } from './chatStorage';
-import { account, deleteRemoteFile, groups, readSetting, rpc, writeSetting } from './core';
+import { account, deleteRemoteFile, groups, isOnline, readSetting, rpc, writeSetting } from './core';
 import { notifyMessageSent } from './notify';
+import { onGroupQueuedSent, queueGroupMessage, queuedGroupFor, type QueuedGroupMessage } from './outbox';
+import { isNetworkError } from '../../../web/shared/session-core';
 
 export type { GroupChatSnapshot, GroupLine } from '../../../web/shared/group-chat-core';
 
@@ -27,5 +29,12 @@ export const openGroupChat = (conversationId: string, epoch: { current: () => nu
     refreshEpoch: epoch.refresh,
     notifySent: notifyMessageSent,
     deleteRemoteFile,
+    offline: {
+      isOnline,
+      isNetworkError,
+      add: item => queueGroupMessage({ conversationId, params: item.params as QueuedGroupMessage['params'], queuedAt: item.queuedAt }),
+      pending: () => queuedGroupFor(conversationId),
+      onSent: listener => onGroupQueuedSent(listener),
+    },
   });
 };
