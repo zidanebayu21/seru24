@@ -204,11 +204,11 @@ export const createGroups = (deps: GroupDeps) => {
   const changedMemberKeys = async (conversationId: string): Promise<string[]> => {
     const { me } = self()
     const rows = await deps.rpc<MemberKeyRow[]>('seru24_get_group_member_keys', { p_conversation_id: conversationId })
-    const changed: string[] = []
-    for (const row of rows) {
-      if (row.user_id !== me.id && !(await isKnownKey(row.user_id, row.public_key))) changed.push(row.user_id)
-    }
-    return changed
+    // satu pembacaan penyimpanan aman per anggota, bersamaan: grup besar tidak menunggu satu per satu saat dibuka
+    const checks = await Promise.all(
+      rows.map(async (row) => (row.user_id !== me.id && !(await isKnownKey(row.user_id, row.public_key)) ? row.user_id : null)),
+    )
+    return checks.filter((id): id is string => id !== null)
   }
 
   /** Percayai kunci terbaru anggota ini (setelah diverifikasi lewat jalur lain). */

@@ -125,15 +125,25 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
     const current = await groups.getGroup(groupId);
     setGroup(current);
     groupRef.current = current;
-    const name = (await groups.groupName(current)) ?? 'Grup (kunci tidak tersedia)';
-    setTitle(name);
-    const list = await groups.getMembers(groupId);
-    setMembers(list);
-    setChangedKeys(await groups.changedMemberKeys(groupId).catch(() => []));
+    const admin = current.role === 'owner' || current.role === 'admin';
+    // keempatnya hanya butuh `current`: dijalankan bersamaan (bukan berurutan) supaya grup terbuka dalam ~2 putaran jaringan
+    const [name, list, changed, pending] = await Promise.all([
+      groups.groupName(current).then(value => {
+        const shown = value ?? 'Grup (kunci tidak tersedia)';
+        setTitle(shown);
+        return shown;
+      }),
+      groups.getMembers(groupId).then(value => {
+        setMembers(value);
+        return value;
+      }),
+      groups.changedMemberKeys(groupId).catch(() => []),
+      admin ? groups.listJoinRequests(groupId) : Promise.resolve([]),
+    ]);
+    setChangedKeys(changed);
+    setRequests(pending);
     // judul dan anggota terakhir disimpan di perangkat supaya grup yang pernah dibuka tampil lengkap tanpa jaringan
     void writeSetting(`group.meta.${account.me?.id}.${groupId}`, JSON.stringify({ title: name, members: list }));
-    const admin = current.role === 'owner' || current.role === 'admin';
-    setRequests(admin ? await groups.listJoinRequests(groupId) : []);
     return list;
   }, [groupId]);
 
@@ -188,6 +198,7 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
     return () => {
       stop();
       stopSnapshot();
+      chat.dispose();
       groups.resetGroups();
     };
   }, [groupId, chat, loadInfo, scrollToEnd]);
@@ -541,6 +552,7 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
   const statusText = (l: GroupLine) => {
     // ✓✓ bila semua anggota yang mengizinkan tanda baca sudah membaca
     const status = bubbleStatus(l, snap.readSeq);
+    if (l.pending && !l.file && l.progress) return l.progress; // teks yang menunggu sinyal (antrean offline)
     return l.pending || l.failed ? status.text : `${formatClock(l.createdAt)}${status.ticks ? ` ${status.ticks}` : ''}`;
   };
 
@@ -844,6 +856,7 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
         onPick={at => void confirmSchedule(at)}
         onInvalid={setScheduleError}
       />
+      {!online && !recorder.recording ? <Text style={ui.muted}>Lampiran dan pesan suara butuh jaringan; teks tetap terkirim otomatis saat online.</Text> : null}
       {recorder.recording ? (
         <RecordingBar
           seconds={recorder.seconds}
