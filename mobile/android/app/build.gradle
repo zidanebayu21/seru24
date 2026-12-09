@@ -143,7 +143,7 @@ dependencies {
     // scrypt (RFC 7914) untuk ScryptModule; R8 hanya menyisakan kelas yang dipakai
     implementation("org.bouncycastle:bcprov-jdk18on:1.80")
     // FCM untuk notifikasi push saat aplikasi ditutup penuh
-    implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
+    implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
     implementation("com.google.firebase:firebase-messaging")
     // Mode Dekat: chat langsung antar HP tanpa internet (NearbyModule)
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
