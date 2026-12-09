@@ -34,6 +34,9 @@ mobile/web-build/
 supabase/.branches/
 supabase/.temp/
 
+# backup database (get_dump_db.ps1): berisi data pribadi, jangan pernah di-commit
+backup/
+
 # logs & OS & editor
 *.log
 npm-debug.log*

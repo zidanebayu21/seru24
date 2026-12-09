@@ -10,6 +10,7 @@ Aplikasi secure chat (pesan terenkripsi end-to-end), web + Android.
 - `supabase/` — migrasi SQL (`migrations/`) dan skrip bantu (`scripts/`)
 - `doc/` — rancangan database, keamanan password/transport, keamanan API (`keamanan-api.md`), diagram alur (draw.io)
 - `release_apk.ps1` — build APK rilis lalu unggah ke Google Drive (link tetap) + info versi untuk pembaruan di aplikasi
+- `get_dump_db.ps1` / `get_restore_dump_db.ps1` — backup seluruh database lalu pindahkan ke proyek Supabase lain tanpa migrasi
 
 ## Deploy di tempat lain
 
@@ -88,6 +89,23 @@ cd ..; .\release_apk.ps1  # build + unggah ke Google Drive (butuh NUXT_GDRIVE_* 
 - `src/env.ts` dibuat dari `mobile/.env` oleh `scripts/gen-env.js` (hanya nilai publik; ikut masuk APK).
 - Kunci chat dan penanda perangkat disimpan di Android Keystore (`react-native-keychain`).
 - Push notification: taruh `google-services.json` dari Firebase di `android/app/` (tanpa file ini build tetap jalan).
+
+## Backup dan pindah database
+
+```powershell
+.\get_dump_db.ps1                                      # backup\<waktu>\ dari web\.env (SUPABASE_DB_*)
+.\get_restore_dump_db.ps1 -EnvFile target.env -Check   # uji di proyek baru lalu ROLLBACK
+.\get_restore_dump_db.ps1 -EnvFile target.env          # pulihkan (minta konfirmasi "YA")
+```
+
+- Backup berisi struktur seru24 + public, semua data (termasuk akun `auth`), trigger di `auth.users`,
+  policy `realtime.messages`, dan job pg_cron. Pengaturan proyek (URL auth, SMTP, kunci API) tidak ikut.
+- Target harus proyek Supabase **baru** (belum ada schema seru24); `target.env` cukup berisi `SUPABASE_DB_*`
+  proyek baru (Session pooler, port 5432). Semua dijalankan dalam satu transaksi: gagal berarti tidak ada yang berubah.
+- `pg_dump` dipilih otomatis dari `C:\Program Files\PostgreSQL\<versi>` (versi >= server).
+- Folder `backup/` berisi data pribadi dan di-`.gitignore`; jangan dibagikan.
+- Setelah restore: ganti URL/kunci Supabase di `web/.env`, Vercel, dan `mobile/.env` (lalu rilis APK baru);
+  semua pengguna login ulang.
 
 ## Grup chat (status)
 
