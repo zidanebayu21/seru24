@@ -61,6 +61,8 @@ const REPORT_REASONS = [
 
 const EMPTY: GroupChatSnapshot = { lines: [], pins: [], pinKeys: [], pinFull: false, hasOlder: false, loadingOlder: false, ready: false, scheduled: [], readSeq: 0 };
 const TOP_LOAD_PX = 80;
+/** Setelah gulir otomatis, event gulir selama jeda ini tidak dipakai untuk menentukan apakah pembaca masih di bawah. */
+const AUTO_SCROLL_QUIET_MS = 400;
 
 const explain = (res: GroupResult, fallback: string) => GROUP_ERRORS[res.code ?? ''] ?? fallback;
 
@@ -112,6 +114,8 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
   const groupRef = useRef<GroupSummary | null>(null);
   const stickRef = useRef(true);
   const contentHeightRef = useRef(0);
+  const listHeightRef = useRef(0);
+  const autoScrollUntilRef = useRef(0);
   groupRef.current = group;
 
   const isAdmin = group?.role === 'owner' || group?.role === 'admin';
@@ -145,7 +149,13 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
     [groupId, loadInfo],
   );
 
-  const jumpToEnd = useCallback(() => listRef.current?.scrollToEnd({ animated: false }), []);
+  // memakai tinggi isi asli dari tata letak (bukan perkiraan FlatList yang meleset saat gelembung belum terukur)
+  const jumpToEnd = useCallback(() => {
+    autoScrollUntilRef.current = Date.now() + AUTO_SCROLL_QUIET_MS;
+    const offset = contentHeightRef.current - listHeightRef.current;
+    if (offset > 0) listRef.current?.scrollToOffset({ offset, animated: false });
+    else listRef.current?.scrollToEnd({ animated: false });
+  }, []);
   const scrollToEnd = useCallback(() => setTimeout(jumpToEnd, 60), [jumpToEnd]);
   // keyboard muncul menyusutkan daftar: pesan terakhir tidak boleh tertutup bila pembaca sedang di bawah
   useKeyboardStick(() => stickRef.current, jumpToEnd);
@@ -685,16 +695,20 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
         maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
         // tinggi gelembung (file, gambar, teks panjang) baru terukur setelah dirender dan pesan sinkronisasi datang belakangan:
         // selama pembaca di bawah, ikuti ukuran isi supaya selalu mendarat di pesan terakhir, seperti ChatScreen
-        onContentSizeChange={() => {
+        onContentSizeChange={(_width, height) => {
+          contentHeightRef.current = height;
           if (stickRef.current) jumpToEnd();
+        }}
+        onLayout={e => {
+          listHeightRef.current = e.nativeEvent.layout.height;
         }}
         onScroll={e => {
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-          // isi yang bertambah tinggi (gambar selesai dimuat) menjauhkan dasar tanpa pembaca menggulir: bukan berarti pembaca pergi dari bawah
-          if (contentSize.height === contentHeightRef.current) {
+          // gulir otomatis (dan isi yang bertambah tinggi karena gambar selesai dimuat) bukan tanda pembaca meninggalkan bawah;
+          // event gulir bisa tiba terlambat, jadi sesaat setelah gulir otomatis penanda tidak dihitung ulang
+          if (Date.now() >= autoScrollUntilRef.current) {
             stickRef.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 160;
           }
-          contentHeightRef.current = contentSize.height;
           if (contentOffset.y < TOP_LOAD_PX && snap.hasOlder && !snap.loadingOlder) void chat.loadOlder();
         }}
         scrollEventThrottle={100}
