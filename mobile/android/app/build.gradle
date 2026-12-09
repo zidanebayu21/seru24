@@ -141,7 +141,7 @@ dependencies {
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
     // scrypt (RFC 7914) untuk ScryptModule; R8 hanya menyisakan kelas yang dipakai
-    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     // FCM untuk notifikasi push saat aplikasi ditutup penuh
     implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
     implementation("com.google.firebase:firebase-messaging")
