@@ -58,6 +58,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
   route(`files/${UUID}/chunk`, 'PUT', 'binary'),
   route('files/delete', 'POST', 'envelope', { fields: ['access_token', 'id'] }),
   route('files/start', 'POST', 'envelope', { fields: ['access_token', 'conversation_id', 'size'] }),
+  route('health', 'GET', 'none'),
   route('push/notify', 'POST', 'envelope', { fields: ['access_token', 'conversation_id', 'message_id'] }),
 ]
 
