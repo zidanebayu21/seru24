@@ -26,6 +26,7 @@ import { useVoiceRecorder } from '../lib/useVoiceRecorder';
 import { ImagePreview, releaseImagePreviews } from '../components/ImagePreview';
 import { ScheduleSheet } from '../components/ScheduleSheet';
 import { pickScheduleAttachment, useScheduleAttachment, type ScheduleAttachment } from '../lib/scheduleAttachment';
+import { useKeyboardStick } from '../lib/useKeyboardStick';
 import { VoiceBubble } from '../components/VoiceBubble';
 import { onVoiceState, pauseVoice, playVoice, resumeVoice, stopVoice, type VoiceState } from '../lib/audio';
 import { deleteCachedFile, downloadFile, findSavedFile, openSavedFile, uploadFile, type PickedFile } from '../lib/files';
@@ -110,6 +111,7 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
   const listRef = useRef<FlatList<GroupLine>>(null);
   const groupRef = useRef<GroupSummary | null>(null);
   const stickRef = useRef(true);
+  const contentHeightRef = useRef(0);
   groupRef.current = group;
 
   const isAdmin = group?.role === 'owner' || group?.role === 'admin';
@@ -143,7 +145,10 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
     [groupId, loadInfo],
   );
 
-  const scrollToEnd = useCallback(() => setTimeout(() => listRef.current?.scrollToEnd({ animated: false }), 60), []);
+  const jumpToEnd = useCallback(() => listRef.current?.scrollToEnd({ animated: false }), []);
+  const scrollToEnd = useCallback(() => setTimeout(jumpToEnd, 60), [jumpToEnd]);
+  // keyboard muncul menyusutkan daftar: pesan terakhir tidak boleh tertutup bila pembaca sedang di bawah
+  useKeyboardStick(() => stickRef.current, jumpToEnd);
 
   useEffect(() => {
     const stopSnapshot = chat.subscribe(setSnap);
@@ -678,9 +683,18 @@ export const GroupScreen = ({ groupId, onBack, share }: Props) => {
         keyExtractor={l => l.key}
         extraData={`${flashKey}|${JSON.stringify(downloads)}`}
         maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+        // tinggi gelembung (file, gambar, teks panjang) baru terukur setelah dirender dan pesan sinkronisasi datang belakangan:
+        // selama pembaca di bawah, ikuti ukuran isi supaya selalu mendarat di pesan terakhir, seperti ChatScreen
+        onContentSizeChange={() => {
+          if (stickRef.current) jumpToEnd();
+        }}
         onScroll={e => {
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-          stickRef.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 160;
+          // isi yang bertambah tinggi (gambar selesai dimuat) menjauhkan dasar tanpa pembaca menggulir: bukan berarti pembaca pergi dari bawah
+          if (contentSize.height === contentHeightRef.current) {
+            stickRef.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 160;
+          }
+          contentHeightRef.current = contentSize.height;
           if (contentOffset.y < TOP_LOAD_PX && snap.hasOlder && !snap.loadingOlder) void chat.loadOlder();
         }}
         scrollEventThrottle={100}

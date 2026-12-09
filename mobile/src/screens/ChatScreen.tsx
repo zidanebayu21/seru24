@@ -88,6 +88,7 @@ import { clearShared, type PendingShare } from '../lib/share';
 import { ScheduleSheet } from '../components/ScheduleSheet';
 import { useVoiceRecorder } from '../lib/useVoiceRecorder';
 import { pickScheduleAttachment, useScheduleAttachment, type ScheduleAttachment } from '../lib/scheduleAttachment';
+import { useKeyboardStick } from '../lib/useKeyboardStick';
 import { MenuItem, PopupMenu } from '../components/PopupMenu';
 import { colors, themed, ui } from '../theme';
 
@@ -121,6 +122,8 @@ type SendParams = Awaited<ReturnType<typeof e2ee.encryptText>> & { p_attachment_
 const SAVED_NOTE = 'Tersimpan di Download/seru24';
 const QUEUED_NOTE = 'Menunggu sinyal, terkirim otomatis saat online';
 const RESEND_MS = 5000;
+/** Jarak gulir (px) dari pesan terbaru yang masih dianggap "sedang di pesan terbaru" (sama dengan GroupScreen: 160). */
+const LATEST_NEAR_PX = 160;
 /** Pesan antrean dalam bentuk ChatMessage agar bisa didekripsi dan ditampilkan seperti pesan lain. */
 const queuedAsMessage = (item: QueuedMessage, myId: string | null): ChatMessage => ({
   id: item.params.p_client_msg_id,
@@ -223,6 +226,10 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
   // aplikasi baru dibuka: kunci chat masih dipulihkan di belakang
   const [preparing, setPreparing] = useState(account.status !== 'ready');
   const listRef = useRef<FlatList<Bubble>>(null);
+  // daftar terbalik (inverted): offset 0 = pesan terbaru; true bila pembaca berada di dekatnya
+  const atLatestRef = useRef(true);
+  // keyboard muncul menyusutkan daftar: pesan terbaru tidak boleh tertutup bila pembaca sedang di sana
+  useKeyboardStick(() => atLatestRef.current, () => listRef.current?.scrollToOffset({ offset: 0, animated: false }));
   const bubblesRef = useRef<Bubble[]>([]);
   const allMessagesRef = useRef<ChatMessage[]>([]);
   const deletedIdsRef = useRef<Set<string>>(new Set());
@@ -1247,6 +1254,10 @@ export const ChatScreen = ({ conversation: initial, share, onBack }: Props) => {
         ref={listRef}
         inverted
         data={reversedBubbles}
+        onScroll={e => {
+          atLatestRef.current = e.nativeEvent.contentOffset.y < LATEST_NEAR_PX;
+        }}
+        scrollEventThrottle={100}
         onScrollToIndexFailed={info => {
           // tinggi gelembung belum terukur: gulir kira-kira dulu, lalu coba lagi
           listRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: false });
