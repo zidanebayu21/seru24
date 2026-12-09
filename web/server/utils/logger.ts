@@ -7,6 +7,8 @@ import { noteSecurityEvent } from './security-alert'
 const MESSAGE_MAX = 500
 const DETAIL_MAX = 300
 const STACK_MAX = 1500
+/** Batas tulis ke system_logs; jauh di bawah OUTBOUND_TIMEOUT_MS karena log tidak boleh menahan respons. */
+export const LOG_WRITE_TIMEOUT_MS = 3000
 
 type LogChannel = 'auth' | 'server' | 'security'
 
@@ -48,6 +50,9 @@ const writeLog = async (event: H3Event, entry: LogEntry) => {
       p_channel: entry.channel,
       p_user: entry.userId ?? (event.context.auditUserId as string | undefined) ?? null,
     })
+    // database yang hang tidak boleh menahan jawaban ke pengguna sampai batas panggilan keluar (20 dtk): baris console di atas
+    // tetap ada di Vercel Logs (OWASP ASVS V11.1.4, CWE-400)
+    .abortSignal(AbortSignal.timeout(LOG_WRITE_TIMEOUT_MS))
     .then((res) => res, (e: unknown) => ({ error: e as Error }))
   if (error) console.error(`[seru24] gagal menulis system_logs: ${error.message}`)
 }

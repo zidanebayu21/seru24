@@ -84,4 +84,17 @@ describe('secure-fetch-core', () => {
     expect(errorMessage({ statusCode: 429 }, 'Default')).toBe('Terlalu banyak percobaan. Tunggu sebentar.')
     expect(errorMessage(null, 'Fallback default')).toBe('Fallback default')
   })
+
+  it('memberi pesan jelas untuk gangguan server (5xx) tanpa menimpa pesan khusus', () => {
+    const generic = new SecureFetchError(500, { statusMessage: 'Terjadi kesalahan server', data: { log_id: 'abc' } })
+    expect(errorMessage(generic, 'Gagal masuk')).toBe('Server sedang gangguan, coba lagi sebentar. (kode log: abc)')
+    // gateway/Vercel menjawab 502/503/504 tanpa body JSON
+    expect(errorMessage(new SecureFetchError(503, null), 'Gagal masuk')).toBe('Server sedang gangguan, coba lagi sebentar.')
+    expect(errorMessage({ statusCode: 504 }, 'Gagal masuk')).toBe('Server sedang gangguan, coba lagi sebentar.')
+    // pesan khusus dari server tetap tampil
+    expect(errorMessage(new SecureFetchError(503, { statusMessage: 'Layanan dokumen belum dikonfigurasi' }), 'Gagal'))
+      .toBe('Layanan dokumen belum dikonfigurasi')
+    // 4xx tidak berubah
+    expect(errorMessage(new SecureFetchError(401, null), 'Gagal masuk')).toBe('Gagal masuk')
+  })
 })

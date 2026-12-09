@@ -72,11 +72,20 @@ export const createSecureFetch = (http: HttpAdapter) => {
   return secureFetch
 }
 
+/** Jawaban 500 umum dari server (sama dengan createError di web/server/utils/logger.ts). */
+const GENERIC_SERVER_ERROR = 'Terjadi kesalahan server'
+export const SERVER_DOWN_MESSAGE = 'Server sedang gangguan, coba lagi sebentar.'
+
 /** Pesan yang aman ditampilkan; detail internal tidak pernah diteruskan (OWASP ASVS V7.4.1). */
 export const errorMessage = (error: unknown, fallback: string): string => {
   const err = error as { data?: ErrorBody | null; statusCode?: number }
-  const message = err?.data?.statusMessage
-    || (err?.statusCode === 429 ? 'Terlalu banyak percobaan. Tunggu sebentar.' : fallback)
+  const serverMessage = err?.data?.statusMessage
+  // 5xx tanpa pesan khusus (500 umum, 502/503/504 dari gateway) berarti gangguan di server, bukan kesalahan input pengguna;
+  // pesan khusus (mis. layanan belum dikonfigurasi) tetap ditampilkan apa adanya
+  const serverDown = (err?.statusCode ?? 0) >= 500 && (!serverMessage || serverMessage === GENERIC_SERVER_ERROR)
+  const message = serverDown
+    ? SERVER_DOWN_MESSAGE
+    : serverMessage || (err?.statusCode === 429 ? 'Terlalu banyak percobaan. Tunggu sebentar.' : fallback)
   const logId = err?.data?.data?.log_id
   return logId ? `${message} (kode log: ${logId})` : message
 }
