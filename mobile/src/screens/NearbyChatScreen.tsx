@@ -68,7 +68,7 @@ export const NearbyChatScreen = ({ userId, onBack }: Props) => {
   }
 
   return (
-    <KeyboardAvoidingView style={ui.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+    <KeyboardAvoidingView style={ui.screen} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
       <View style={styles.header}>
         <Pressable accessibilityRole="button" accessibilityLabel="Kembali" onPress={onBack} hitSlop={8}>
           <Text style={{ color: colors.accent, fontSize: 22 }}>‹</Text>
